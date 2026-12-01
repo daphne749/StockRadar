@@ -12,5 +12,12 @@
         "note": "Ipo到期",
         "target_price": 0.0,
         "reminder_date": "2026-12-08"
+    },
+    "CELH": {
+        "status": "observing",
+        "cost": 0.0,
+        "note": "觀察到時趨勢是否支撐",
+        "target_price": 31.0,
+        "reminder_date": ""
     }
 }
