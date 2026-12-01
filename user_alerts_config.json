@@ -2,8 +2,8 @@
     "FOUR": {
         "status": "observing",
         "cost": 0.0,
-        "note": "量縮止跌、出現下影線或紅k轉強分批切入",
-        "target_price": 38.5,
+        "note": "等待這波從 $46.50 拉回後，在 EMA 10（$42.97）至 EMA 20（$42.25） 之間出現縮量止跌或下影線，可先建 1/3～1/2 部位。",
+        "target_price": 42.25,
         "reminder_date": ""
     },
     "SPCX": {
