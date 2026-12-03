@@ -19,5 +19,12 @@
         "note": "觀察到時趨勢是否支撐",
         "target_price": 31.0,
         "reminder_date": ""
+    },
+    "FTNT": {
+        "status": "observing",
+        "cost": 0.0,
+        "note": "20 ma",
+        "target_price": 143.0,
+        "reminder_date": ""
     }
 }
