@@ -1,11 +1,4 @@
 {
-    "SPCX": {
-        "status": "observing",
-        "cost": 0.0,
-        "note": "Ipo到期",
-        "target_price": 0.0,
-        "reminder_date": "2026-12-08"
-    },
     "FTNT": {
         "status": "observing",
         "cost": 0.0,
