@@ -1,0 +1,22 @@
+{
+    "excluded_tickers": [
+        "BABA",
+        "JD",
+        "PDD",
+        "NIO",
+        "XPEV",
+        "LI",
+        "BIDU",
+        "BILI",
+        "FUTU",
+        "TIGR",
+        "TAL",
+        "EDU",
+        "YMM",
+        "VIPS",
+        "IQ",
+        "ZTO",
+        "TME"
+    ],
+    "note": "可手動擴充，或於低價穩健選股頁面直接一鍵加入黑名單"
+}
