@@ -1,5 +1,6 @@
 streamlit
-yfinance>=0.2.54
+yfinance>=1.8.0
+curl_cffi
 pandas
 numpy
 requests
