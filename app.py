@@ -9,11 +9,18 @@ import requests
 import urllib.parse
 import socket
 import urllib3.util.connection as urllib3_cn
+
 from decision_center import (
     render_watchlist_decision_panel,
     get_cached_decision_badge,
     DB_DECISION_HISTORY,
 )
+from market_scanner import (
+    fetch_tw_full_market_candidates,
+    fetch_us_full_market_candidates,
+    batch_technical_prefilter,
+)
+from low_price_screener import render_low_price_tab
 
 # === 1. 網頁全域設定與手機端按鈕優化 ===
 st.set_page_config(page_title="專業波段選股系統", page_icon="📈", layout="wide")
@@ -25,7 +32,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("📈 雙引擎波段選股雷達")
-st.markdown("💰 **資金風控**：每單 30,000 TWD | 🎯 **核心策略**：20MA 回調買入 + 30% 停利 + 智慧情境監控")
+st.markdown("💰 **資金風控**：每單 30,000 TWD | 🎯 **核心策略**：全市場動態撈股 + 20MA 回調買入 + 30% 停利 + 智慧情境監控")
 
 # === GitHub 雲端雙向同步模組 ===
 def get_github_config():
@@ -61,11 +68,12 @@ def load_json_sync(file_path, default_data):
     return default_data
 
 def save_json_sync(file_path, data):
-    # 先寫入本機暫存
+    dir_name = os.path.dirname(file_path)
+    if dir_name:
+        os.makedirs(dir_name, exist_ok=True)
     with open(file_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=4)
 
-    # 若有設定 GITHUB_TOKEN，同步寫回 GitHub
     token, repo = get_github_config()
     if not token:
         return False, "僅儲存於暫存區（尚未設定 GITHUB_TOKEN）"
@@ -485,8 +493,9 @@ def analyze_stock_master(ticker, is_tw=True, max_price=99999, min_foreign=0, min
     display_ticker = ticker.replace(".TW", "").replace(".TWO", "")
     if is_tw:
         stock_name = TW_STOCK_NAMES.get(display_ticker, "")
+        suffix_tag = " (櫃)" if ticker.endswith(".TWO") else ""
         if stock_name:
-            display_ticker = f"{display_ticker} {stock_name}"
+            display_ticker = f"{display_ticker} {stock_name}{suffix_tag}"
 
     return {
         "overview": {
@@ -511,7 +520,7 @@ def analyze_stock_master(ticker, is_tw=True, max_price=99999, min_foreign=0, min
         }
     }
 
-# === 5. 智慧情境警報引擎 (已加入空值防呆保護) ===
+# === 5. 智慧情境警報引擎 ===
 def generate_smart_alert(ticker, user_settings):
     stock = yf.Ticker(ticker)
     try:
@@ -625,13 +634,14 @@ def color_us(val):
         return f'color: {color}; font-weight: bold;'
     return ''
 
-# === 7. 介面呈現 (五大整合分頁) ===
-tab_ai_rec, tab_tw, tab_us, tab_alerts, tab_tearsheet = st.tabs([
+# === 7. 介面呈現 (六大分頁) ===
+tab_ai_rec, tab_tw, tab_us, tab_alerts, tab_tearsheet, tab_low_price = st.tabs([
     "🤖 AI 潛力股推薦",
     "🇹🇼 台股波段雷達", 
     "🇺🇸 美股波段雷達", 
     "🔔 智慧趨勢提醒與健檢", 
-    "📄 一鍵個股簡報"
+    "📄 一鍵個股簡報",
+    "💎 低價穩健選股（$1–$40）"
 ])
 
 # ----------------- 分頁 0：AI 基本面潛力股推薦 -----------------
@@ -735,18 +745,14 @@ with tab_ai_rec:
 
 # ----------------- 分頁 1：台股波段雷達 -----------------
 with tab_tw:
-    st.header("🇹🇼 台股波段雷達")
+    st.header("🇹🇼 台股波段雷達（全市場動態版）")
     
     st.markdown("""
     <div style="background-color: #262730; padding: 15px; border-radius: 8px; border: 1px solid #4f4f4f; margin-bottom: 20px;">
-        <span style="font-size: 1.1em; font-weight: bold; color: #ff4b4b;">核心策略：20MA 回調買入法 + 多因子濾網</span><br>
-        <span style="color: #d1d1d1;">這套雷達旨在幫您避開「追高被套」的風險，專門尋找<b>大趨勢保護下，剛好拉回支撐</b>的潛力股。</span><br><br>
-        <span style="font-weight: bold; color: #ffffff;">🔍 動態掃描的篩選條件包含：</span><br>
+        <span style="font-size: 1.1em; font-weight: bold; color: #ff4b4b;">核心策略：全市場動態撈股 + 20MA 回調買入法</span><br>
         <span style="color: #d1d1d1;">
-        1. <b>技術面 (隱藏多頭)</b>：股票必須在季線 (60MA) 之上，近一個月只溫和上漲 (0~15%)，且今天剛好回踩或緊貼月線 (20MA)，風險極低。<br>
-        2. <b>籌碼面 (大人照顧)</b>：自動串接 FinMind，可透過下方滑桿自訂過濾出近期外資或投信正在偷偷佈局的股票。<br>
-        3. <b>基本面 (估值評估)</b>：自動計算遠期本益比 (Forward PE)，幫您判斷現在買進是便宜、合理還是偏貴。<br>
-        4. <b>消息面 (未來潛力)</b>：掃描最新新聞，偵測是否具備「成長、創新高、受惠」等題材，即使技術面破線也會給予關注提醒。
+        1. <b>第一階段（全市場初篩）</b>：即時串接證交所（上市）＋櫃買中心（上櫃）約 1,800 檔行情，過濾掉 ETF 與低量冷門股，挑選成交最活絡之候選標的。<br>
+        2. <b>第二階段（技術＋籌碼共振）</b>：批次計算季線 (60MA) 與月線 (20MA) 位階，並透過 FinMind 過濾外資／投信動向與遠期本益比。
         </span>
     </div>
     """, unsafe_allow_html=True)
@@ -829,58 +835,81 @@ with tab_tw:
     )
 
     st.markdown("---")
-    st.subheader("🔍 市場動態掃描 (非主流・隱藏多頭・籌碼共振)")
+    st.subheader("🔍 台股全市場動態掃描（上市＋上櫃即時撈股）")
 
-    col1, col2 = st.columns(2)
-    with col1: max_price_tw = st.number_input("最高股價 (台幣)", value=150, step=10, key="max_tw")
-    with col2: min_foreign = st.slider("外資近5日買超 > (張)", 0, 5000, 0, 500)
+    col1, col2, col3 = st.columns(3)
+    with col1: max_price_tw = st.number_input("最高股價 (台幣)", value=200, step=10, key="max_tw")
+    with col2: min_vol_tw = st.number_input("日成交量下限 (張)", value=800, step=200, min_value=100, key="min_vol_tw")
+    with col3: top_n_tw = st.slider("活絡候選池上限 (檔)", 30, 120, 80, 10, key="top_n_tw")
     
-    col3, col4 = st.columns(2)
-    with col3: min_trust = st.slider("投信近5日買超 > (張)", 0, 2000, 0, 100)
-    with col4:
-        st.write("")
+    col4, col5, col6 = st.columns(3)
+    with col4: min_foreign = st.slider("外資近5日買超 > (張)", 0, 5000, 0, 500)
+    with col5: min_trust = st.slider("投信近5日買超 > (張)", 0, 2000, 0, 100)
+    with col6:
+        include_otc_tw = st.checkbox("納入上櫃股票 (.TWO)", value=True, key="otc_tw")
         stealth_only = st.checkbox("只抓隱藏多頭", value=True, key="stealth_tw")
         
-    if st.button("🚀 執行台股動態掃描", type="primary", use_container_width=True):
-        with st.spinner("掃描市場與計算中..."):
-            TW_BROAD_POOL = ["1504.TW", "1519.TW", "1605.TW", "2313.TW", "2368.TW", "2520.TW", "2609.TW", "2618.TW", "3017.TW", "3231.TW", "3324.TW", "8996.TW", "9958.TW", "2308.TW", "2376.TW"]
+    if st.button("🚀 執行台股全市場動態掃描", type="primary", use_container_width=True):
+        with st.spinner("第一階段：向證交所／櫃買中心撈取全市場即時收盤行情..."):
+            stage1_tickers, tw_stats = fetch_tw_full_market_candidates(
+                max_price=max_price_tw,
+                min_vol_lots=min_vol_tw,
+                top_n=top_n_tw,
+                include_otc=include_otc_tw,
+            )
+
+        with st.spinner(f"第二階段：對全市場前 {len(stage1_tickers)} 檔活絡股批次運算 20MA／60MA 技術面..."):
+            tech_passed, valid_cnt = batch_technical_prefilter(
+                stage1_tickers,
+                stealth_only=stealth_only,
+                max_price=max_price_tw,
+                max_output=25,
+            )
+
+        with st.spinner(f"第三階段：對技術面過關的 {len(tech_passed)} 檔補抓 FinMind 法人籌碼與估值..."):
             scan_res, eps_res = [], []
-            for t in TW_BROAD_POOL:
-                res = analyze_stock_master(t, is_tw=True, max_price=max_price_tw, min_foreign=min_foreign, min_trust=min_trust, filter_stealth=stealth_only)
+            for t in tech_passed:
+                res = analyze_stock_master(
+                    t, is_tw=True, max_price=max_price_tw,
+                    min_foreign=min_foreign, min_trust=min_trust, filter_stealth=stealth_only
+                )
                 if res:
                     scan_res.append(res["overview"])
                     eps_res.append(res["eps_details"])
+
+        st.caption(
+            f"📡 資料源：{tw_stats['source']} ｜ 全市場母體 **{tw_stats['total_market']}** 檔 → "
+            f"符合價量門檻 **{tw_stats['after_liq']}** 檔 → 活絡初篩 **{tw_stats['selected_n']}** 檔 → "
+            f"技術面過關 **{len(tech_passed)}** 檔 → 籌碼精選 **{len(scan_res)}** 檔"
+        )
+        
+        if scan_res:
+            st.success(f"✅ 全市場掃描完成，共發現 {len(scan_res)} 檔符合條件之台股！")
+            st.dataframe(
+                pd.DataFrame(scan_res).style.map(color_tw, subset=['單日漲跌(%)', '近一月漲跌(%)']),
+                use_container_width=True, hide_index=True
+            )
+            with st.expander("📊 點擊展開 EPS 獲利分析表"):
+                st.table(pd.DataFrame(eps_res))
             
-            if scan_res:
-                st.success(f"✅ 發現優質標的！")
-                st.dataframe(
-                    pd.DataFrame(scan_res).style.map(color_tw, subset=['單日漲跌(%)', '近一月漲跌(%)']),
-                    use_container_width=True, hide_index=True
-                )
-                with st.expander("📊 點擊展開 EPS 獲利分析表"):
-                    st.table(pd.DataFrame(eps_res))
-                
-                dc_lines = [f"**🇹🇼 台股波段雷達掃描結果 ({datetime.date.today()})**\n"]
-                for r in scan_res:
-                    dc_lines.append(f"• **{r['標的']}**｜現價 {r['收盤價']:.2f}｜{r['綜合決策']}｜停損 {r['防守停損']:.2f} / 停利 {r['停利目標']:.2f}")
-                ok, s_msg = send_discord_msg("\n".join(dc_lines))
-                if ok: st.toast("📲 已同步推播台股掃描結果至 Discord！")
-            else:
-                st.info("💡 今日掃描池中，沒有符合技術面買點的股票。")
+            dc_lines = [f"**🇹🇼 台股全市場波段雷達掃描 ({datetime.date.today()})**\n"]
+            for r in scan_res[:15]:
+                dc_lines.append(f"• **{r['標的']}**｜現價 {r['收盤價']:.2f}｜{r['綜合決策']}｜停損 {r['防守停損']:.2f} / 停利 {r['停利目標']:.2f}")
+            ok, s_msg = send_discord_msg("\n".join(dc_lines))
+            if ok: st.toast("📲 已同步推播台股掃描結果至 Discord！")
+        else:
+            st.info("💡 本次全市場活絡候選池中，沒有同時滿足技術面與籌碼條件的股票（可嘗試調高股價上限、調降籌碼門檻，或取消勾選「只抓隱藏多頭」）。")
 
 # ----------------- 分頁 2：美股波段雷達 -----------------
 with tab_us:
-    st.header("🇺🇸 美股波段雷達")
+    st.header("🇺🇸 美股波段雷達（全市場動態版）")
     
     st.markdown("""
     <div style="background-color: #262730; padding: 15px; border-radius: 8px; border: 1px solid #4f4f4f; margin-bottom: 20px;">
-        <span style="font-size: 1.1em; font-weight: bold; color: #00cc96;">核心策略：20MA 回調買入法 + 多因子濾網</span><br>
-        <span style="color: #d1d1d1;">這套雷達旨在幫您避開「追高被套」的風險，專門尋找<b>大趨勢保護下，剛好拉回支撐</b>的潛力美股。</span><br><br>
-        <span style="font-weight: bold; color: #ffffff;">🔍 動態掃描的篩選條件包含：</span><br>
+        <span style="font-size: 1.1em; font-weight: bold; color: #00cc96;">核心策略：全美股動態撈股 + 20MA 回調買入法</span><br>
         <span style="color: #d1d1d1;">
-        1. <b>技術面 (隱藏多頭)</b>：勾選「只抓隱藏多頭」時，專門鎖定在季線 (60MA) 之上、近一月溫和上漲 (0~15%) 且緊貼月線 (20MA) 的標的；<b>取消勾選則會放寬限制並一併掃描熱門權值股</b>。<br>
-        2. <b>基本面 (估值評估)</b>：自動計算遠期本益比 (Forward PE)，幫您判斷現在買進是便宜、合理還是偏貴。<br>
-        3. <b>消息面 (未來潛力)</b>：掃描最新新聞，偵測是否具備「成長、創新高、受惠」等題材，即使技術面破線也會給予關注提醒。
+        1. <b>第一階段（全美股動態初篩）</b>：透過 <code>yfinance.EquityQuery</code> 即時向 NYSE／NASDAQ／AMEX 撈取符合價位、市值與流動性之普通股。<br>
+        2. <b>隱藏多頭 vs 全市場</b>：勾選「只抓隱藏多頭」時自動聚焦中小型成長股並嚴格鎖定 20MA 回踩；<b>取消勾選則納入大型熱門權值股並放寬技術位階</b>。
         </span>
     </div>
     """, unsafe_allow_html=True)
@@ -959,58 +988,80 @@ with tab_us:
     )
 
     st.markdown("---")
-    st.subheader("🔍 市場動態掃描 (隱藏多頭 / 熱門權值股)")
+    st.subheader("🔍 美股全市場動態掃描（NYSE / NASDAQ / AMEX）")
     
-    col_u1, col_u2 = st.columns([1, 1])
+    col_u1, col_u2, col_u3 = st.columns(3)
     with col_u1:
-        max_price_us = st.number_input("最高股價 (美元)", value=1000, step=50, key="max_us")
+        max_price_us = st.number_input("最高股價 (美元)", value=500, step=50, key="max_us")
     with col_u2:
-        st.write("")
-        stealth_only_us = st.checkbox("只抓隱藏多頭", value=True, key="stealth_us", help="取消勾選時，將放寬技術面條件並一併抓取 NVDA、AAPL、MSFT 等熱門股")
+        min_vol_us = st.number_input("近3月日均量下限 (股)", value=1000000, step=500000, min_value=200000, key="min_vol_us")
+    with col_u3:
+        top_n_us = st.slider("活絡候選池上限 (檔)", 30, 120, 80, 10, key="top_n_us")
 
-    scan_us_btn = st.button("🚀 執行美股動態掃描", type="primary", use_container_width=True)
+    stealth_only_us = st.checkbox(
+        "只抓隱藏多頭（勾選：聚焦中小型股＋20MA 回踩；取消：納入大型熱門權值股）",
+        value=True,
+        key="stealth_us",
+    )
+
+    scan_us_btn = st.button("🚀 執行美股全市場動態掃描", type="primary", use_container_width=True)
 
     if scan_us_btn:
-        with st.spinner("掃描美股板塊與計算中..."):
-            US_NICHE_POOL = ["FOUR", "VRT", "ONON", "CELH", "ELF", "UBER", "HOOD", "RDDT", "WING", "DKNG", "PLTR", "DDOG", "CRWD", "ARM"]
-            US_HOT_POOL = ["NVDA", "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "AVGO", "AMD", "NFLX", "MU", "ORCL", "CRM", "TSM"]
-            
-            scan_pool_us = US_NICHE_POOL if stealth_only_us else list(dict.fromkeys(US_NICHE_POOL + US_HOT_POOL))
+        with st.spinner("第一階段：向全美股市場動態初篩符合價量條件之普通股..."):
+            stage1_us, us_stats = fetch_us_full_market_candidates(
+                max_price=max_price_us,
+                stealth_only=stealth_only_us,
+                min_vol=min_vol_us,
+                top_n=top_n_us,
+            )
+
+        with st.spinner(f"第二階段：對前 {len(stage1_us)} 檔活絡美股批次運算 20MA／60MA 技術面..."):
+            tech_passed_us, _ = batch_technical_prefilter(
+                stage1_us,
+                stealth_only=stealth_only_us,
+                max_price=max_price_us,
+                max_output=25,
+            )
+
+        with st.spinner(f"第三階段：對技術面過關的 {len(tech_passed_us)} 檔補抓遠期本益比與題材新聞..."):
             scan_res_us, eps_res_us = [], []
-            for t in scan_pool_us:
+            for t in tech_passed_us:
                 res = analyze_stock_master(t, is_tw=False, max_price=max_price_us, filter_stealth=stealth_only_us)
                 if res:
                     scan_res_us.append(res["overview"])
                     eps_res_us.append(res["eps_details"])
+
+        st.caption(
+            f"📡 資料源：{us_stats['source']} ｜ 市場符合初篩 **{us_stats['total_market']}** 檔 → "
+            f"撈取活絡前 **{us_stats['selected_n']}** 檔 → 技術面過關 **{len(tech_passed_us)}** 檔 → 精選 **{len(scan_res_us)}** 檔"
+        )
+        
+        if scan_res_us:
+            mode_label = "隱藏多頭" if stealth_only_us else "全市場含熱門權值股"
+            st.success(f"✅ 全美股掃描完成（{mode_label}），共發現 {len(scan_res_us)} 檔標的！")
+            st.dataframe(
+                pd.DataFrame(scan_res_us).style.map(color_us, subset=['單日漲跌(%)', '近一月漲跌(%)']), 
+                use_container_width=True, hide_index=True
+            )
+            with st.expander("📊 點擊展開 EPS 獲利分析表"):
+                st.table(pd.DataFrame(eps_res_us))
             
-            if scan_res_us:
-                mode_label = "隱藏多頭" if stealth_only_us else "全池含熱門股"
-                st.success(f"✅ 掃描完成（{mode_label}），共篩選出 {len(scan_res_us)} 檔標的！")
-                st.dataframe(
-                    pd.DataFrame(scan_res_us).style.map(color_us, subset=['單日漲跌(%)', '近一月漲跌(%)']), 
-                    use_container_width=True, hide_index=True
-                )
-                with st.expander("📊 點擊展開 EPS 獲利分析表"):
-                    st.table(pd.DataFrame(eps_res_us))
-                
-                dc_lines_us = [f"**🇺🇸 美股波段雷達掃描結果 ({datetime.date.today()}｜{mode_label})**\n"]
-                for r in scan_res_us:
-                    dc_lines_us.append(f"• **{r['標的']}**｜現價 ${r['收盤價']:.2f}｜{r['綜合決策']}｜停損 ${r['防守停損']:.2f} / 停利 ${r['停利目標']:.2f}")
-                ok, s_msg = send_discord_msg("\n".join(dc_lines_us))
-                if ok: st.toast("📲 已同步推播美股掃描結果至 Discord！")
-            else:
-                st.info("💡 今日市場無符合條件的標的（可嘗試取消勾選「只抓隱藏多頭」以檢視熱門股）。")
+            dc_lines_us = [f"**🇺🇸 美股全市場波段雷達掃描 ({datetime.date.today()}｜{mode_label})**\n"]
+            for r in scan_res_us[:15]:
+                dc_lines_us.append(f"• **{r['標的']}**｜現價 ${r['收盤價']:.2f}｜{r['綜合決策']}｜停損 ${r['防守停損']:.2f} / 停利 ${r['停利目標']:.2f}")
+            ok, s_msg = send_discord_msg("\n".join(dc_lines_us))
+            if ok: st.toast("📲 已同步推播美股掃描結果至 Discord！")
+        else:
+            st.info("💡 本次全美股活絡候選池中無符合條件的標的（可嘗試取消勾選「只抓隱藏多頭」或調高股價上限）。")
 
 # ----------------- 分頁 3：智慧趨勢提醒與健檢 -----------------
 with tab_alerts:
     st.header("🧠 情境式智慧趨勢監控與持股健檢")
     st.markdown("設定專屬監控標的，系統會在技術面達標、或到達特定日期/價格時跳出具體行動建議並同步推播至 Discord。")
 
-    # 若剛完成儲存或刪除正在編輯的項目，於繪製欄位前重置表單
     if st.session_state.pop("pending_alert_reset", False):
         reset_alert_form()
     
-    # Discord 與 GitHub 同步狀態區塊
     with st.expander("📲 Discord 推播與 GitHub 排程同步狀態", expanded=False):
         cur_webhook = get_discord_webhook()
         gh_token, gh_repo = get_github_config()
@@ -1033,7 +1084,6 @@ with tab_alerts:
             if ok: st.success("✅ 測試訊息已發送！請查看您的 Discord 頻道通知。")
             else: st.error(f"❌ 發送失敗：{msg}")
 
-    # 顯示儲存成功或同步警告訊息
     feedback = st.session_state.pop("alert_save_feedback", None)
     if feedback:
         ok_fb, msg_fb = feedback
@@ -1051,7 +1101,6 @@ with tab_alerts:
         with c_ed_cancel:
             st.button("✖️ 取消編輯", on_click=reset_alert_form, use_container_width=True)
 
-    # 改用一般容器（不使用 st.form），讓勾選日期後立刻展開日期選單，按一次即可儲存
     with st.container(border=True):
         ticker_input = st.text_input(
             "股票代號 (台股上市加 .TW、上櫃加 .TWO，美股直接輸入)",
@@ -1078,7 +1127,6 @@ with tab_alerts:
         if st.button(btn_label, type="primary", use_container_width=True, key="btn_save_alert"):
             if ticker_input and ticker_input.strip():
                 ticker = ticker_input.strip().upper()
-                # 若編輯時更改了股票代號，一併移除舊代號避免重複
                 if editing_tk and editing_tk != ticker and editing_tk in st.session_state['user_config']:
                     del st.session_state['user_config'][editing_tk]
 
@@ -1099,7 +1147,6 @@ with tab_alerts:
             else:
                 st.warning("⚠️ 請先輸入股票代號再儲存。")
 
-    # 目前監控清單管理（支援一鍵編輯與刪除）
     st.markdown("---")
     st.subheader("📋 目前監控清單管理")
     config = st.session_state['user_config']
@@ -1251,3 +1298,14 @@ with tab_tearsheet:
                 st.error("雷達偵測到近期包含「衰退、下修」等保守關鍵字。")
             else: 
                 st.write("近期新聞情緒平穩。")
+
+# ----------------- 分頁 5：低價穩健選股（$1–$40） -----------------
+with tab_low_price:
+    render_low_price_tab(
+        load_json_sync=load_json_sync,
+        save_json_sync=save_json_sync,
+        send_discord_msg=send_discord_msg,
+        fetch_news_text_fn=fetch_news_text,
+        get_tw_monthly_revenue_fn=get_tw_monthly_revenue,
+        db_watchlists_path=DB_WATCHLISTS,
+    )
