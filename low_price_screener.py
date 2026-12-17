@@ -888,10 +888,7 @@ def render_low_price_tab(
     st.session_state["lp_screener_df"] = df_final
 
     # --- 選股結果上方：AI 決策中心按鈕 ---
-    st.markdown("---")
-    top_ai_c1, top_ai_c2 = st.columns(2)
-    run_ai_selected_top = top_ai_c1.button("🤖 送出勾選標的至 AI 決策中心（上限 10 檔）", use_container_width=True, key="lp_ai_sel_top")
-    run_ai_top5_top = top_ai_c2.button("⚡ 一鍵送出綜合前 5 檔至 AI 決策中心", type="primary", use_container_width=True, key="lp_ai_top5_top")
+    run_ai_selected_top, run_ai_top5_top = False, False
 
     # --- 選股結果互動表格 ---
     st.subheader(f"📋 低價穩健候選名單（共 {len(df_final)} 檔，依綜合分數排序）")
