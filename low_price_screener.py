@@ -527,6 +527,53 @@ def _get_gemini_api_key(user_input_key=""):
     return os.environ.get("GEMINI_API_KEY", "").strip()
 
 
+def _resolve_gemini_models(api_key):
+    """自動查詢此金鑰目前可用的 Gemini 文字模型，優先挑選最新 Flash 系列"""
+    candidates = []
+    try:
+        res = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+            timeout=10,
+        )
+        if res.status_code == 200:
+            skip_kws = (
+                "embedding", "imagen", "veo", "tts", "audio", "image",
+                "aqa", "gemma", "robotics", "computer-use", "deep-research", "live"
+            )
+            flash_models, other_models = [], []
+            for m in res.json().get("models", []):
+                name = m.get("name", "")
+                methods = m.get("supportedGenerationMethods", [])
+                if "generateContent" not in methods or "gemini" not in name.lower():
+                    continue
+                nl = name.lower()
+                if any(k in nl for k in skip_kws) or nl == "models/gemini-2.5-flash":
+                    continue
+                if "flash" in nl:
+                    flash_models.append(name)
+                else:
+                    other_models.append(name)
+
+            flash_models.sort(key=lambda x: (
+                0 if "flash-latest" in x else (1 if "gemini-3" in x else (2 if "2.5-flash-lite" in x else 3)),
+                x
+            ))
+            other_models.sort(reverse=True)
+            candidates = flash_models + other_models
+    except Exception:
+        pass
+
+    for fb in [
+        "models/gemini-flash-latest",
+        "models/gemini-2.5-flash-lite",
+        "models/gemini-3-flash-preview",
+        "models/gemini-2.0-flash",
+    ]:
+        if fb not in candidates:
+            candidates.append(fb)
+    return candidates[:8]
+
+
 def call_low_price_ai_decision(api_key, candidates_payload, updated_at):
     if not api_key:
         return False, "尚未設定 GEMINI_API_KEY（請於 Streamlit Secrets、環境變數或下方欄位輸入 API Key）。"
@@ -537,35 +584,38 @@ def call_low_price_ai_decision(api_key, candidates_payload, updated_at):
         candidates_json=json.dumps(candidates_payload, ensure_ascii=False, indent=2),
     )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
     body = {
         "system_instruction": {"parts": [{"text": LOW_PRICE_SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {"temperature": 0.2},
     }
 
-    for attempt in range(3):
+    models_to_try = _resolve_gemini_models(api_key)
+    last_err = "⚠️ 無法找到可用的 Gemini 模型，請稍後再試。"
+
+    for model_name in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={api_key}"
         try:
             res = requests.post(url, json=body, timeout=45)
             if res.status_code == 200:
                 text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return True, text
+                return True, f"*(使用模型：`{model_name.replace('models/', '')}`)*\n\n{text}"
+            if res.status_code == 404:
+                last_err = f"⚠️ 模型 `{model_name}` 目前不可用（404），已嘗試切換其他模型。"
+                continue
             if res.status_code == 429:
-                if attempt < 2:
-                    time.sleep(2.0 * (attempt + 1))
-                    continue
-                return False, "⚠️ LLM API 額度不足或觸發速率限制（HTTP 429），請稍後再試或檢查 API 配額。"
-            if res.status_code in (401, 403):
-                return False, "⚠️ Gemini API Key 無效或權限不足（HTTP 401/403），請檢查金鑰設定。"
-            return False, f"⚠️ AI 服務回應異常（狀態碼 {res.status_code}）：{res.text[:160]}"
-        except requests.exceptions.Timeout:
-            if attempt < 2:
+                last_err = "⚠️ LLM API 額度不足或觸發速率限制（HTTP 429），請稍後再試或檢查 API 配額。"
                 time.sleep(1.5)
                 continue
-            return False, "⚠️ LLM API 連線逾時（Timeout），建議減少勾選檔數（例如改選 5 檔）後重試。"
+            if res.status_code in (401, 403):
+                return False, "⚠️ Gemini API Key 無效或權限不足（HTTP 401/403），請檢查金鑰設定。"
+            last_err = f"⚠️ AI 服務回應異常（`{model_name}`，狀態碼 {res.status_code}）：{res.text[:400]}"
+        except requests.exceptions.Timeout:
+            last_err = "⚠️ LLM API 連線逾時（Timeout），建議減少勾選檔數（例如改選 5 檔）後重試。"
         except Exception as e:
-            return False, f"⚠️ 呼叫 AI 決策中心發生例外：{e}"
-    return False, "⚠️ AI 呼叫失敗，請稍後再試。"
+            last_err = f"⚠️ 呼叫 AI 決策中心發生例外：{e}"
+
+    return False, last_err
 
 
 def _build_ai_candidate_json(row):
