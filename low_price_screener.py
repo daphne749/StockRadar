@@ -6,11 +6,19 @@ import hashlib
 import datetime
 import email.utils
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
 import yfinance as yf
+from bs4 import BeautifulSoup
+
+try:
+    from curl_cffi import requests as cffi_requests
+except Exception:
+    cffi_requests = None
 
 from prompts_low_price import LOW_PRICE_SYSTEM_PROMPT, LOW_PRICE_USER_PROMPT_TEMPLATE
 from decision_center import (
@@ -26,28 +34,18 @@ from decision_center import (
 BLACKLIST_FILE = "data/excluded_tickers.json"
 CACHE_FILE = "data/low_price_cache.json"
 
-# 美國主要交易所代碼（NYSE / NASDAQ / AMEX，排除 OTC 場外市場）
 ALLOWED_US_EXCHANGES = {"NYQ", "NMS", "NGM", "NCM", "ASE", "PCX", "BTS", "NYSE", "NASDAQ", "AMEX"}
 
-# 內建跨產業多元美股中低價備援候選池（當 yfinance.screen 不支援或限流時啟用）
 FALLBACK_CANDIDATE_POOL = [
-    # 科技 / AI / 雲端 / 軟體
-    "PATH", "DOCN", "GTLB", "CFLT", "ESTC", "FSLY", "BOX", "DBX", "ZUO", "S", "HCP", "NTNX", "ASAN", "SMAR",
-    # 半導體 / 硬體 / 光通訊
-    "INTC", "STM", "GFS", "UMC", "ASX", "ACLS", "FORM", "AMKR", "WOLF", "RMBS", "AEHR", "AOSL", "LUMN", "HPE",
-    # 電力 / 能源 / 再生能源
+    "PATH", "DOCN", "GTLB", "CFLT", "ESTC", "FSLY", "BOX", "DBX", "S", "NTNX", "ASAN",
+    "INTC", "STM", "GFS", "UMC", "ASX", "ACLS", "FORM", "AMKR", "WOLF", "RMBS", "HPE",
     "AES", "OXY", "DVN", "APA", "HAL", "BKR", "KMI", "ET", "PAA", "FSLR", "RUN", "BE", "FLNC", "AR",
-    # 工業 / 航太 / 國防 / 自動化
-    "KTOS", "RKLB", "ACHR", "JOBY", "SYM", "FAST", "CLF", "AA", "FCX", "MP", "STLA", "F", "GM", "WAB",
-    # 金融 / 金融科技
-    "SOFI", "NU", "AFRM", "PYPL", "HOOD", "KEY", "RF", "HBAN", "FITB", "ALLY", "SYF", "SCHW", "BAC",
-    # 消費 / 零售 / 餐飲 / 旅遊
-    "CELH", "ONON", "CAVA", "BROS", "SHAK", "AAL", "DAL", "CCL", "NCLH", "RIVN", "LCID", "UA", "GPS", "M",
-    # 航運 / 物流 / 原物料 / 成熟醫材
-    "ZIM", "SBLK", "STNG", "VALE", "RIO", "BHP", "NEM", "GOLD", "BSX", "BAX", "HOLX", "NVST", "ALGN",
+    "KTOS", "RKLB", "ACHR", "JOBY", "SYM", "CLF", "AA", "FCX", "MP", "STLA", "F", "GM",
+    "SOFI", "NU", "AFRM", "PYPL", "HOOD", "KEY", "RF", "HBAN", "FITB", "ALLY", "SYF", "BAC",
+    "CELH", "ONON", "BROS", "AAL", "DAL", "CCL", "NCLH", "RIVN", "UA", "M",
+    "ZIM", "SBLK", "STNG", "VALE", "RIO", "BHP", "NEM", "GOLD", "BAX", "HOLX", "NVST",
 ]
 
-# 硬性排除常數
 CN_HK_COUNTRIES = {"china", "hong kong", "macau", "macao", "cn", "hk", "mo", "people's republic of china", "prc"}
 TAX_HAVEN_COUNTRIES = {"cayman islands", "british virgin islands", "bvi", "bermuda"}
 CN_HK_CITIES = {"beijing", "shanghai", "shenzhen", "guangzhou", "hangzhou", "hong kong", "macau", "suzhou", "nanjing", "chengdu", "xiamen"}
@@ -58,12 +56,14 @@ CN_SUMMARY_PATTERN = re.compile(
 )
 ADR_NAME_PATTERN = re.compile(r"\b(adr|ads|sponsored|depositary|american depositary)\b", re.IGNORECASE)
 SPAC_PATTERN = re.compile(r"(blank check|special purpose acquisition|acquisition corp|spac\b)", re.IGNORECASE)
+
 BIOTECH_INDUSTRY_STRICT = {"biotechnology"}
 BIOTECH_INDUSTRY_RD = {
     "diagnostics & research",
     "drug manufacturers—specialty & generic",
     "drug manufacturers - specialty & generic",
     "drug manufacturers—general",
+    "drug manufacturers - general",
 }
 BIOTECH_KEYWORDS = [
     "clinical-stage", "clinical stage", "phase 1", "phase 2", "phase 3",
@@ -72,11 +72,10 @@ BIOTECH_KEYWORDS = [
     "therapeutics", "fda nda", "fda bla", "investigational drug",
 ]
 
-# 全產業題材關鍵字字典（排除生技新藥標籤）
 THEME_KEYWORDS = {
     "AI/雲端": ["ai", "artificial intelligence", "cloud", "saas", "data center", "llm", "cybersecurity", "software"],
     "半導體": ["semiconductor", "chip", "wafer", "foundry", "gpu", "memory", "packaging", "silicon", "photonics"],
-    "電力/能源": ["power", "energy", "grid", "nuclear", "solar", "oil", "gas", "pipeline", "utility", "battery", "electrification"],
+    "電力/能源": ["power", "energy", "grid", "nuclear", "solar", "oil", "gas", "pipeline", "midstream", "utility", "battery", "electrification"],
     "工業/自動化": ["industrial", "automation", "robotics", "manufacturing", "machinery", "infrastructure", "construction"],
     "金融/金融科技": ["bank", "fintech", "payment", "credit", "lending", "insurance", "brokerage", "financial"],
     "消費/零售": ["retail", "consumer", "beverage", "restaurant", "apparel", "e-commerce", "travel", "hotel", "airline"],
@@ -97,81 +96,217 @@ def _safe_float(val):
         return None
 
 
-def _retry_call(fn, retries=3, base_delay=0.8):
-    last_err = None
-    for attempt in range(retries):
+def _parse_finviz_num(val):
+    if val is None:
+        return None
+    s = str(val).strip().replace(",", "")
+    if not s or s in ("-", "--", "N/A", "nan", "None"):
+        return None
+    if s.endswith("%"):
+        return _safe_float(s[:-1])
+    mult = 1.0
+    if s.endswith("T"):
+        mult, s = 1e12, s[:-1]
+    elif s.endswith("B"):
+        mult, s = 1e9, s[:-1]
+    elif s.endswith("M"):
+        mult, s = 1e6, s[:-1]
+    elif s.endswith("K"):
+        mult, s = 1e3, s[:-1]
+    f = _safe_float(s)
+    return f * mult if f is not None else None
+
+
+def _http_get_text(url, timeout=12):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://finviz.com/",
+    }
+    for attempt in range(3):
         try:
-            return fn()
-        except Exception as e:
-            last_err = e
-            err_str = str(e).lower()
-            sleep_sec = base_delay * (2 ** attempt)
-            if "429" in err_str or "too many requests" in err_str or "rate" in err_str:
-                sleep_sec *= 2.0
-            time.sleep(sleep_sec)
-    raise last_err
+            if cffi_requests is not None:
+                res = cffi_requests.get(url, headers=headers, impersonate="chrome", timeout=timeout)
+            else:
+                res = requests.get(url, headers=headers, timeout=timeout)
+            if res.status_code == 200:
+                return res.text
+            if res.status_code in (429, 503):
+                time.sleep(1.2 * (attempt + 1))
+                continue
+            return ""
+        except Exception:
+            time.sleep(0.8 * (attempt + 1))
+    return ""
 
 
 # =========================================================
-# 第一階段：動態偵測 yfinance.screen 初篩候選池（30–80 檔）
+# Finviz 全美股初篩與四大財報檢視表抓取（避開 Yahoo 401）
 # =========================================================
-def fetch_stage1_candidates(max_candidates=75):
-    """
-    優先使用 yfinance EquityQuery + yf.screen（動態偵測版本支援度），
-    若不支援或遭限流則降級使用內建跨產業候選池，確保服務不中斷。
-    """
-    source_label = ""
-    candidates = []
+def _parse_finviz_screener_table(html):
+    if not html:
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    for table in soup.find_all("table"):
+        trs = table.find_all("tr")
+        if len(trs) < 2:
+            continue
+        headers = [c.get_text(" ", strip=True) for c in trs[0].find_all(["th", "td"])]
+        if "No." in headers and "Ticker" in headers:
+            records = []
+            for tr in trs[1:]:
+                cells = [c.get_text(" ", strip=True) for c in tr.find_all("td")]
+                if len(cells) == len(headers):
+                    rec = dict(zip(headers, cells))
+                    if rec.get("Ticker") and rec.get("Ticker") != "Ticker":
+                        records.append(rec)
+            if records:
+                return records
+    return []
 
-    if hasattr(yf, "EquityQuery") and hasattr(yf, "screen"):
+
+def _fetch_finviz_view(view_code, query_params, max_rows=60):
+    merged = {}
+    for start_r in range(1, max_rows + 1, 20):
+        url = f"https://finviz.com/screener.ashx?v={view_code}&{query_params}&r={start_r}"
+        html = _http_get_text(url, timeout=14)
+        rows = _parse_finviz_screener_table(html)
+        if not rows:
+            break
+        for r in rows:
+            tk = str(r.get("Ticker", "")).strip().upper()
+            if tk:
+                merged[tk] = r
+        if len(rows) < 20:
+            break
+        time.sleep(0.35)
+    return merged
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _fetch_finviz_quote_detail_cached(ticker):
+    """抓單檔 Finviz 個股頁面的 Sales Q/Q、EPS (ttm) 與公司簡介（供二次防漏與 AI 使用）"""
+    html = _http_get_text(f"https://finviz.com/quote.ashx?t={ticker}", timeout=10)
+    if not html:
+        return {}
+    soup = BeautifulSoup(html, "html.parser")
+    metrics = {}
+    snap_table = soup.find("table", class_="snapshot-table2")
+    if snap_table:
+        for tr in snap_table.find_all("tr"):
+            tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+            for i in range(0, len(tds) - 1, 2):
+                metrics[tds[i]] = tds[i + 1]
+
+    summary = ""
+    prof = soup.find("td", class_="fullview-profile") or soup.find("div", class_="quote_profile-bio")
+    if prof:
+        summary = prof.get_text(" ", strip=True)
+    else:
+        for el in soup.find_all(["td", "div", "p"]):
+            cls = " ".join(el.get("class") or []).lower()
+            if "profile" in cls or "description" in cls:
+                txt = el.get_text(" ", strip=True)
+                if len(txt) > 80:
+                    summary = txt
+                    break
+
+    return {
+        "revenue_yoy": _parse_finviz_num(metrics.get("Sales Q/Q")),
+        "eps_ttm": _parse_finviz_num(metrics.get("EPS (ttm)")),
+        "avg_volume_3m": _parse_finviz_num(metrics.get("Avg Volume")),
+        "beta": _parse_finviz_num(metrics.get("Beta")),
+        "gross_margin": _parse_finviz_num(metrics.get("Gross Margin")),
+        "operating_margin": _parse_finviz_num(metrics.get("Oper. Margin")),
+        "debt_to_equity": _parse_finviz_num(metrics.get("Debt/Eq")),
+        "forward_pe": _parse_finviz_num(metrics.get("Forward P/E")),
+        "ps_ratio": _parse_finviz_num(metrics.get("P/S")),
+        "p_fcf": _parse_finviz_num(metrics.get("P/FCF")),
+        "roe": _parse_finviz_num(metrics.get("ROE")),
+        "business_summary_snippet": summary[:550],
+    }
+
+
+def _batch_fetch_klines_yf(tickers):
+    """用 yf.download 一次批次抓取 6 個月日線，精算收盤價、ATR14%、HV60 與 20MA 乖離%"""
+    out = {}
+    if not tickers:
+        return out
+    try:
+        batch_df = yf.download(
+            tickers=tickers,
+            period="6mo",
+            group_by="ticker",
+            auto_adjust=True,
+            progress=False,
+            threads=True,
+        )
+    except Exception:
+        return out
+    if batch_df is None or batch_df.empty:
+        return out
+
+    is_multi = isinstance(batch_df.columns, pd.MultiIndex)
+    for tk in tickers:
         try:
-            q = yf.EquityQuery("and", [
-                yf.EquityQuery("eq", ["region", "us"]),
-                yf.EquityQuery("btwn", ["intradayprice", 1.0, 40.0]),
-                yf.EquityQuery("gte", ["intradaymarketcap", 250_000_000]),
-                yf.EquityQuery("gte", ["avgdailyvol3m", 300_000]),
-            ])
-            res = _retry_call(lambda: yf.screen(q, size=max_candidates, sortField="avgdailyvol3m", sortAsc=False), retries=2)
-            quotes = res.get("quotes", []) if isinstance(res, dict) else []
-            for item in quotes:
-                sym = str(item.get("symbol", "")).strip().upper()
-                qtype = str(item.get("quoteType", "")).upper()
-                exch = str(item.get("exchange", "")).upper()
-                if not sym or "^" in sym or "." in sym or "-" in sym:
+            if is_multi:
+                if tk not in batch_df.columns.get_level_values(0):
                     continue
-                if qtype and qtype != "EQUITY":
+                hist = batch_df[tk].dropna(subset=["Close", "High", "Low", "Volume"])
+            else:
+                if len(tickers) != 1:
                     continue
-                if exch and exch not in ALLOWED_US_EXCHANGES:
-                    continue
-                candidates.append(sym)
-            if len(candidates) >= 15:
-                source_label = f"yfinance EquityQuery Screener（即時初篩 {len(candidates)} 檔）"
-                return list(dict.fromkeys(candidates))[:max_candidates], source_label
-        except Exception as e:
-            source_label = f"備援跨產業候選池（yfinance Screener 回應受限：{str(e)[:60]}）"
+                hist = batch_df.dropna(subset=["Close", "High", "Low", "Volume"])
 
-    if not source_label:
-        source_label = f"備援跨產業候選池（yfinance {getattr(yf, '__version__', '未知')} 介面不支援 Screener）"
+            if len(hist) < 25:
+                continue
+            close, high, low = hist["Close"], hist["High"], hist["Low"]
+            price = _safe_float(close.iloc[-1])
+            if price is None or price <= 0:
+                continue
 
-    merged = list(dict.fromkeys(candidates + FALLBACK_CANDIDATE_POOL))[:max_candidates]
-    return merged, source_label
+            ma20 = _safe_float(close.rolling(20).mean().iloc[-1])
+            ma20_bias_pct = ((price - ma20) / ma20 * 100.0) if (ma20 and ma20 > 0) else None
+
+            tr = pd.concat([
+                high - low,
+                (high - close.shift(1)).abs(),
+                (low - close.shift(1)).abs(),
+            ], axis=1).max(axis=1)
+            atr14 = _safe_float(tr.rolling(14).mean().iloc[-1])
+            atr_pct = (atr14 / price * 100.0) if (atr14 is not None and price > 0) else None
+
+            hv60 = None
+            if len(close) >= 61:
+                rets = close.pct_change().dropna().tail(60)
+                if len(rets) >= 40:
+                    hv60 = _safe_float(rets.std() * np.sqrt(252) * 100.0)
+
+            avg_vol_60 = _safe_float(hist["Volume"].tail(60).mean())
+            out[tk] = {
+                "price": round(price, 2),
+                "atr_pct": round(atr_pct, 2) if atr_pct is not None else None,
+                "hv60": round(hv60, 2) if hv60 is not None else None,
+                "ma20_bias_pct": round(ma20_bias_pct, 2) if ma20_bias_pct is not None else None,
+                "avg_vol_60": avg_vol_60,
+                "data_date": hist.index[-1].strftime("%Y-%m-%d"),
+            }
+        except Exception:
+            continue
+    return out
 
 
 # =========================================================
-# 第二階段：硬排除規則、日線指標與基本面補齊（快取原始 DataFrame）
+# 硬性排除規則（多層防漏）
 # =========================================================
 def evaluate_hard_exclusions(ticker, info, blacklist_set, strict_tax_haven=True, exclude_rd_pharma=True, exclude_all_healthcare=False, usa_only=False):
-    """
-    回傳 (is_excluded: bool, category: str, reason: str)
-    category 可為: 'blacklist' | 'china' | 'biotech' | 'type_exchange' | 'ok'
-    """
     if ticker in blacklist_set:
         return True, "blacklist", "位於手動黑名單 (data/excluded_tickers.json)"
 
     qtype = str(info.get("quoteType", "")).upper()
     exchange = str(info.get("exchange", "")).upper()
-    name = str(info.get("shortName") or info.get("longName") or "")
-    summary = str(info.get("longBusinessSummary") or "")
+    name = str(info.get("name") or "")
+    summary = str(info.get("business_summary_snippet") or "")
     summary_head = summary[:500]
     country = str(info.get("country") or "").strip()
     country_l = country.lower()
@@ -182,7 +317,6 @@ def evaluate_hard_exclusions(ticker, info, blacklist_set, strict_tax_haven=True,
     industry = str(info.get("industry") or "").strip()
     industry_l = industry.lower()
 
-    # 1. 標的類型與交易所過濾（僅保留美國主要交易所普通股，排除 ETF/SPAC/OTC/權證）
     if qtype and qtype != "EQUITY":
         return True, "type_exchange", f"非普通股（quoteType={qtype}）"
     if exchange and exchange not in ALLOWED_US_EXCHANGES:
@@ -190,7 +324,7 @@ def evaluate_hard_exclusions(ticker, info, blacklist_set, strict_tax_haven=True,
     if SPAC_PATTERN.search(name) or SPAC_PATTERN.search(summary_head):
         return True, "type_exchange", "空殼公司 / SPAC"
 
-    # 2. 排除中概股（多層防漏）
+    # 1. 中概股多層防漏
     if country_l in CN_HK_COUNTRIES:
         return True, "china", f"國家／總部屬中港澳（{country}）"
     if phone.startswith("+86") or phone.startswith("+852") or phone.startswith("86 ") or phone.startswith("852 "):
@@ -203,13 +337,12 @@ def evaluate_hard_exclusions(ticker, info, blacklist_set, strict_tax_haven=True,
         if country_l in TAX_HAVEN_COUNTRIES or any(th in summary_head.lower() for th in ["cayman islands", "british virgin islands"]):
             return True, "china", f"嚴格模式排除開曼／BVI／百慕達註冊公司（{country or '簡介標註'}）"
 
-    # ADR / ADS 過濾與僅限美國本土切換
     if ADR_NAME_PATTERN.search(name):
         return True, "china", f"排除 ADR / 外國存託憑證（{name}）"
     if usa_only and country_l not in ("united states", "usa", "us"):
         return True, "type_exchange", f"僅限美國本土企業（目前 country={country or 'N/A'}）"
 
-    # 3. 排除生技股（產業 + 簡介雙重防漏）
+    # 2. 生技股雙重防漏
     if exclude_all_healthcare and sector.lower() == "healthcare":
         return True, "biotech", "已開啟「排除整個 Healthcare 板塊」"
     if industry_l in BIOTECH_INDUSTRY_STRICT:
@@ -225,140 +358,162 @@ def evaluate_hard_exclusions(ticker, info, blacklist_set, strict_tax_haven=True,
     return False, "ok", ""
 
 
-def _compute_single_ticker_raw(ticker):
-    """抓取單檔 info 與 6 個月日線並計算技術與基本面原始數據"""
-    stock = yf.Ticker(ticker)
-    info = _retry_call(lambda: stock.info or {}, retries=2, base_delay=0.6)
-    hist = _retry_call(lambda: stock.history(period="6mo"), retries=2, base_delay=0.6)
-    if hist is None or hist.empty:
-        return None
-    hist = hist.dropna(subset=["Close", "High", "Low", "Volume"])
-    if len(hist) < 25:
-        return None
-
-    close = hist["Close"]
-    high = hist["High"]
-    low = hist["Low"]
-    price = _safe_float(close.iloc[-1])
-    if price is None or price <= 0:
-        return None
-
-    ma20 = _safe_float(close.rolling(20).mean().iloc[-1])
-    ma20_bias_pct = ((price - ma20) / ma20 * 100.0) if (ma20 and ma20 > 0) else None
-
-    tr = pd.concat([
-        high - low,
-        (high - close.shift(1)).abs(),
-        (low - close.shift(1)).abs(),
-    ], axis=1).max(axis=1)
-    atr14 = _safe_float(tr.rolling(14).mean().iloc[-1])
-    atr_pct = (atr14 / price * 100.0) if (atr14 is not None and price > 0) else None
-
-    hv60 = None
-    if len(close) >= 61:
-        rets = close.pct_change().dropna().tail(60)
-        if len(rets) >= 40:
-            hv60 = _safe_float(rets.std() * np.sqrt(252) * 100.0)
-
-    # 20MA 位階標籤
-    if ma20_bias_pct is None:
-        pos_label = "資料不足"
-    elif -2.0 <= ma20_bias_pct <= 3.0:
-        pos_label = "回測 20MA 附近"
-    elif 3.0 < ma20_bias_pct <= 8.0:
-        pos_label = "站穩 20MA"
-    elif ma20_bias_pct > 8.0:
-        pos_label = "短線乖離偏大"
-    else:
-        pos_label = "位於 20MA 下方"
-
-    # Debt/Equity 單位正規化（yfinance 多以百分比回傳，如 120 代表 1.20 倍）
-    raw_dte = _safe_float(info.get("debtToEquity"))
-    dte_ratio = (raw_dte / 100.0) if (raw_dte is not None and raw_dte > 10.0) else raw_dte
-
-    rev_yoy = _safe_float(info.get("revenueGrowth"))
-    rev_yoy_pct = rev_yoy * 100.0 if rev_yoy is not None else None
-    gm = _safe_float(info.get("grossMargins"))
-    gm_pct = gm * 100.0 if gm is not None else None
-    opm = _safe_float(info.get("operatingMargins"))
-    opm_pct = opm * 100.0 if opm is not None else None
-    roe = _safe_float(info.get("returnOnEquity"))
-    roe_pct = roe * 100.0 if roe is not None else None
-
-    avg_vol_3m = _safe_float(info.get("averageVolume")) or _safe_float(hist["Volume"].tail(60).mean())
-
-    missing_fields = []
-    check_map = {
-        "Beta": _safe_float(info.get("beta")),
-        "營收年增%": rev_yoy_pct,
-        "毛利率": gm_pct,
-        "營益率": opm_pct,
-        "FCF": _safe_float(info.get("freeCashflow")),
-        "D/E": dte_ratio,
-        "Forward P/E": _safe_float(info.get("forwardPE")),
-        "ROE": roe_pct,
-    }
-    for k, v in check_map.items():
-        if v is None:
-            missing_fields.append(k)
-
-    return {
-        "ticker": ticker,
-        "name": str(info.get("shortName") or info.get("longName") or ticker),
-        "country": str(info.get("country") or "N/A"),
-        "city": str(info.get("city") or ""),
-        "state": str(info.get("state") or ""),
-        "phone": str(info.get("phone") or ""),
-        "quoteType": str(info.get("quoteType") or ""),
-        "exchange": str(info.get("exchange") or ""),
-        "sector": str(info.get("sector") or "N/A"),
-        "industry": str(info.get("industry") or "N/A"),
-        "price": round(price, 2),
-        "market_cap": _safe_float(info.get("marketCap")),
-        "avg_volume_3m": avg_vol_3m,
-        "beta": _safe_float(info.get("beta")),
-        "atr_pct": round(atr_pct, 2) if atr_pct is not None else None,
-        "hv60": round(hv60, 2) if hv60 is not None else None,
-        "ma20_bias_pct": round(ma20_bias_pct, 2) if ma20_bias_pct is not None else None,
-        "position_label": pos_label,
-        "revenue_yoy": round(rev_yoy_pct, 2) if rev_yoy_pct is not None else None,
-        "gross_margin": round(gm_pct, 2) if gm_pct is not None else None,
-        "operating_margin": round(opm_pct, 2) if opm_pct is not None else None,
-        "eps_ttm": _safe_float(info.get("trailingEps")),
-        "fcf": _safe_float(info.get("freeCashflow")),
-        "debt_to_equity": round(dte_ratio, 2) if dte_ratio is not None else None,
-        "forward_pe": round(_safe_float(info.get("forwardPE")), 2) if _safe_float(info.get("forwardPE")) is not None else None,
-        "ps_ratio": round(_safe_float(info.get("priceToSalesTrailing12Months")), 2) if _safe_float(info.get("priceToSalesTrailing12Months")) is not None else None,
-        "roe": round(roe_pct, 2) if roe_pct is not None else None,
-        "missing_fields": missing_fields,
-        "business_summary_snippet": str(info.get("longBusinessSummary") or "")[:550],
-        "data_date": hist.index[-1].strftime("%Y-%m-%d"),
-    }
-
-
+# =========================================================
+# 兩段式快取資料擷取（Finviz 財報＋初篩 + yf.download 批次日線）
+# =========================================================
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_raw_universe_cached(max_candidates=75):
-    """快取兩段式抓回的原始 DataFrame，所有 UI 滑桿均在外部即時過濾"""
-    tickers, stage1_source = fetch_stage1_candidates(max_candidates=max_candidates)
-    rows = []
-    failed_tickers = []
-    for idx, tk in enumerate(tickers):
-        try:
-            rec = _compute_single_ticker_raw(tk)
-            if rec:
-                rows.append(rec)
-        except Exception as e:
-            failed_tickers.append({"ticker": tk, "error": str(e)[:80]})
-        if (idx + 1) % 8 == 0:
-            time.sleep(0.25)
+def fetch_raw_universe_cached(max_candidates=60):
+    # 第一階段：Finviz 全美股普通股初篩（$1–$40、市值 ≥ $300M、日均量 ≥ 500K、排除 ETF）
+    base_filter = "f=ind_stocksonly,cap_smallover,sh_avgvol_o500,sh_price_u40&o=-volume"
+    overview_map = _fetch_finviz_view(111, base_filter, max_rows=max_candidates)
 
-    updated_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    if overview_map:
+        tickers = list(overview_map.keys())[:max_candidates]
+        stage1_source = f"Finviz 全美股動態初篩 + Yahoo 日線（初篩 {len(tickers)} 檔）"
+    else:
+        tickers = FALLBACK_CANDIDATE_POOL[:max_candidates]
+        t_param = f"t={','.join(tickers)}"
+        overview_map = _fetch_finviz_view(111, t_param, max_rows=max_candidates)
+        stage1_source = (
+            f"備援跨產業候選池 + Finviz 財報（{len(tickers)} 檔）"
+            if overview_map
+            else f"備援跨產業候選池（Finviz 連線受限，僅含日線技術指標）"
+        )
+
+    # 第二階段 A：用同一批代號抓齊 Valuation(121)、Financial(161)、Technical(171)
+    t_query = f"t={','.join(tickers)}"
+    val_map = _fetch_finviz_view(121, t_query, max_rows=max_candidates) if overview_map else {}
+    fin_map = _fetch_finviz_view(161, t_query, max_rows=max_candidates) if overview_map else {}
+    tech_map = _fetch_finviz_view(171, t_query, max_rows=max_candidates) if overview_map else {}
+
+    # 第二階段 B：批次下載 6 個月日線精算 ATR%、HV60 與 20MA 乖離
+    kline_map = _batch_fetch_klines_yf(tickers)
+
+    # 第二階段 C：針對非明顯中概／生技之前 30 檔，併發補抓 Finviz 個股頁（營收 YoY + EPS + 公司簡介）
+    enrich_targets = []
+    for tk in tickers:
+        ov = overview_map.get(tk, {})
+        c_l = str(ov.get("Country", "")).strip().lower()
+        ind_l = str(ov.get("Industry", "")).strip().lower()
+        if c_l in CN_HK_COUNTRIES or c_l in TAX_HAVEN_COUNTRIES or ind_l in BIOTECH_INDUSTRY_STRICT:
+            continue
+        enrich_targets.append(tk)
+        if len(enrich_targets) >= 32:
+            break
+
+    detail_map = {}
+    if overview_map and enrich_targets:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = {ex.submit(_fetch_finviz_quote_detail_cached, tk): tk for tk in enrich_targets}
+            for fut in as_completed(futs):
+                tk = futs[fut]
+                try:
+                    detail_map[tk] = fut.result() or {}
+                except Exception:
+                    detail_map[tk] = {}
+
+    rows = []
+    for tk in tickers:
+        ov = overview_map.get(tk, {})
+        vl = val_map.get(tk, {})
+        fn = fin_map.get(tk, {})
+        tc = tech_map.get(tk, {})
+        kl = kline_map.get(tk, {})
+        dt = detail_map.get(tk, {})
+
+        price = kl.get("price") or _parse_finviz_num(ov.get("Price"))
+        if price is None or price <= 0:
+            continue
+
+        market_cap = _parse_finviz_num(ov.get("Market Cap") or vl.get("Market Cap") or fn.get("Market Cap"))
+        avg_vol_3m = dt.get("avg_volume_3m") or kl.get("avg_vol_60") or _parse_finviz_num(ov.get("Volume"))
+        beta = dt.get("beta") if dt.get("beta") is not None else _parse_finviz_num(tc.get("Beta"))
+
+        atr_pct = kl.get("atr_pct")
+        if atr_pct is None:
+            raw_atr = _parse_finviz_num(tc.get("ATR"))
+            if raw_atr is not None and price > 0:
+                atr_pct = round(raw_atr / price * 100.0, 2)
+
+        ma20_bias_pct = kl.get("ma20_bias_pct")
+        if ma20_bias_pct is None:
+            ma20_bias_pct = _parse_finviz_num(tc.get("SMA20"))
+
+        if ma20_bias_pct is None:
+            pos_label = "資料不足"
+        elif -2.0 <= ma20_bias_pct <= 3.0:
+            pos_label = "回測 20MA 附近"
+        elif 3.0 < ma20_bias_pct <= 8.0:
+            pos_label = "站穩 20MA"
+        elif ma20_bias_pct > 8.0:
+            pos_label = "短線乖離偏大"
+        else:
+            pos_label = "位於 20MA 下方"
+
+        revenue_yoy = dt.get("revenue_yoy")
+        gross_margin = dt.get("gross_margin") if dt.get("gross_margin") is not None else _parse_finviz_num(fn.get("Gross M"))
+        operating_margin = dt.get("operating_margin") if dt.get("operating_margin") is not None else _parse_finviz_num(fn.get("Oper M"))
+        debt_to_equity = dt.get("debt_to_equity") if dt.get("debt_to_equity") is not None else _parse_finviz_num(fn.get("Debt/Eq"))
+        forward_pe = dt.get("forward_pe") if dt.get("forward_pe") is not None else _parse_finviz_num(vl.get("Fwd P/E"))
+        ps_ratio = dt.get("ps_ratio") if dt.get("ps_ratio") is not None else _parse_finviz_num(vl.get("P/S"))
+        p_fcf = dt.get("p_fcf") if dt.get("p_fcf") is not None else _parse_finviz_num(vl.get("P/FCF"))
+        roe = dt.get("roe") if dt.get("roe") is not None else _parse_finviz_num(fn.get("ROE"))
+        eps_ttm = dt.get("eps_ttm")
+        fcf = round(market_cap / p_fcf, 2) if (market_cap and p_fcf and p_fcf > 0) else None
+
+        missing_fields = []
+        for k, v in {
+            "Beta": beta,
+            "營收年增%": revenue_yoy,
+            "毛利率": gross_margin,
+            "營益率": operating_margin,
+            "FCF": fcf,
+            "D/E": debt_to_equity,
+            "Forward P/E": forward_pe,
+            "ROE": roe,
+        }.items():
+            if v is None:
+                missing_fields.append(k)
+
+        rows.append({
+            "ticker": tk,
+            "name": str(ov.get("Company") or tk),
+            "country": str(ov.get("Country") or "N/A"),
+            "city": "",
+            "state": "",
+            "phone": "",
+            "quoteType": "EQUITY",
+            "exchange": "",
+            "sector": str(ov.get("Sector") or "N/A"),
+            "industry": str(ov.get("Industry") or "N/A"),
+            "price": round(price, 2),
+            "market_cap": market_cap,
+            "avg_volume_3m": avg_vol_3m,
+            "beta": round(beta, 2) if beta is not None else None,
+            "atr_pct": round(atr_pct, 2) if atr_pct is not None else None,
+            "hv60": kl.get("hv60"),
+            "ma20_bias_pct": round(ma20_bias_pct, 2) if ma20_bias_pct is not None else None,
+            "position_label": pos_label,
+            "revenue_yoy": round(revenue_yoy, 2) if revenue_yoy is not None else None,
+            "gross_margin": round(gross_margin, 2) if gross_margin is not None else None,
+            "operating_margin": round(operating_margin, 2) if operating_margin is not None else None,
+            "eps_ttm": round(eps_ttm, 2) if eps_ttm is not None else None,
+            "fcf": fcf,
+            "debt_to_equity": round(debt_to_equity, 2) if debt_to_equity is not None else None,
+            "forward_pe": round(forward_pe, 2) if forward_pe is not None else None,
+            "ps_ratio": round(ps_ratio, 2) if ps_ratio is not None else None,
+            "roe": round(roe, 2) if roe is not None else None,
+            "missing_fields": missing_fields,
+            "business_summary_snippet": dt.get("business_summary_snippet", ""),
+            "data_date": kl.get("data_date") or datetime.date.today().strftime("%Y-%m-%d"),
+        })
+
     return {
-        "updated_at": updated_at,
+        "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "stage1_source": stage1_source,
         "stage1_count": len(tickers),
         "rows": rows,
-        "failed_tickers": failed_tickers,
+        "failed_tickers": [],
     }
 
 
@@ -411,7 +566,6 @@ def tag_themes(sector, industry, summary, news_items):
 # 100 分制透明評分公式
 # =========================================================
 def compute_scores(row, weights):
-    # 1. 基本面分數 (0~100)
     f_score = 50.0
     rev = row.get("revenue_yoy")
     if rev is not None:
@@ -423,11 +577,10 @@ def compute_scores(row, weights):
     if fcf is not None:
         f_score += 12 if fcf > 0 else -10
     dte = row.get("debt_to_equity")
-    if dte is not None and row.get("sector") not in ("Financial Services", "Utilities"):
+    if dte is not None and row.get("sector") not in ("Financial", "Financial Services", "Utilities"):
         f_score += 8 if dte < 0.8 else (-10 if dte > 1.8 else 0)
     f_score = float(np.clip(f_score, 0, 100))
 
-    # 2. 波動穩定度分數 (0~100)
     v_score = 55.0
     beta = row.get("beta")
     if beta is not None:
@@ -441,7 +594,6 @@ def compute_scores(row, weights):
         else: v_score -= 15
     v_score = float(np.clip(v_score, 0, 100))
 
-    # 3. 技術位階 / 20MA 距離分數 (0~100)
     t_score = 50.0
     bias = row.get("ma20_bias_pct")
     if bias is not None:
@@ -452,7 +604,6 @@ def compute_scores(row, weights):
         elif -5.0 <= bias < -1.5: t_score = 55.0
         else: t_score = 32.0
 
-    # 4. 題材與新聞熱度分數 (0~100)
     news_items = row.get("news_items") or []
     themes = row.get("theme_tags") or ["其他"]
     n_score = 45.0
@@ -482,30 +633,8 @@ def compute_scores(row, weights):
     }
 
 
-# =========================================================
-# 供 GitHub Actions 盤後排程呼叫的快取輸出介面
-# =========================================================
-def export_low_price_cache(output_path=CACHE_FILE, max_candidates=75):
-    """可由 daily_scan.py 呼叫，預先產生本地 JSON 快取供 Streamlit Cloud 秒開"""
-    tickers, stage1_source = fetch_stage1_candidates(max_candidates=max_candidates)
-    rows = []
-    for idx, tk in enumerate(tickers):
-        try:
-            rec = _compute_single_ticker_raw(tk)
-            if rec:
-                rows.append(rec)
-        except Exception:
-            continue
-        if (idx + 1) % 8 == 0:
-            time.sleep(0.25)
-
-    payload = {
-        "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "stage1_source": f"排程快取｜{stage1_source}",
-        "stage1_count": len(tickers),
-        "rows": rows,
-        "failed_tickers": [],
-    }
+def export_low_price_cache(output_path=CACHE_FILE, max_candidates=60):
+    payload = fetch_raw_universe_cached.__wrapped__(max_candidates=max_candidates)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -513,7 +642,7 @@ def export_low_price_cache(output_path=CACHE_FILE, max_candidates=75):
 
 
 # =========================================================
-# 內嵌 AI 決策中心呼叫模組（嚴禁寫死 API Key + Hash 快取）
+# 內嵌 AI 決策中心（自動偵測金鑰支援的最新 Gemini 模型）
 # =========================================================
 def _get_gemini_api_key(user_input_key=""):
     if user_input_key and user_input_key.strip():
@@ -528,7 +657,6 @@ def _get_gemini_api_key(user_input_key=""):
 
 
 def _resolve_gemini_models(api_key):
-    """自動查詢此金鑰目前可用的 Gemini 文字模型，優先挑選最新 Flash 系列"""
     candidates = []
     try:
         res = requests.get(
@@ -648,7 +776,6 @@ def _build_ai_candidate_json(row):
 
 
 def _render_inline_single_deep_analysis(ticker, get_tw_monthly_revenue_fn):
-    """直接呼叫既有 decision_center.py 函式，在本分頁展開單股深度健檢（不跳頁）"""
     st.markdown(f"#### 🔬 單股深度研究報告：{ticker}（沿用既有決策引擎）")
     with st.spinner(f"正在執行 {ticker} 五維度深研分析..."):
         stock = yf.Ticker(ticker)
@@ -656,7 +783,10 @@ def _render_inline_single_deep_analysis(ticker, get_tw_monthly_revenue_fn):
         if df_stock is None or df_stock.empty or len(df_stock.dropna(subset=["Close"])) < 60:
             st.error(f"❌ 無法取得 {ticker} 足夠的歷史資料。")
             return
-        info = stock.info or {}
+        try:
+            info = stock.info or {}
+        except Exception:
+            info = {}
         df_bench = yf.Ticker("^GSPC").history(period="2y")
         sector = info.get("sector", "")
         sector_etf = SECTOR_ETF_MAP.get(sector)
@@ -696,9 +826,7 @@ def render_low_price_tab(
     st.header("💎 低價穩健選股（$1–$40）")
     st.caption("策略聚焦：$1–$40 美股普通股｜中等波動｜強制排除中概股與生技新藥｜配合單筆台幣 3 萬元碎股配置、20MA 防守與 30% 停利參考（僅供研究，無自動下單）。")
 
-    # 專屬 session_state 初始化（全面加上 lp_ 前綴確保隔離）
     if "lp_raw_bundle" not in st.session_state:
-        # 預設僅讀取本地快取檔，嚴禁自動觸發即時 API 掃描
         local_cache = load_json_sync(CACHE_FILE, None)
         st.session_state["lp_raw_bundle"] = local_cache if (isinstance(local_cache, dict) and local_cache.get("rows")) else None
     if "lp_blacklist_data" not in st.session_state:
@@ -716,7 +844,6 @@ def render_low_price_tab(
     if "lp_pending_add_wl" not in st.session_state:
         st.session_state["lp_pending_add_wl"] = ""
 
-    # --- 頂部操作列：手動觸發掃描 ---
     c_scan1, c_scan2, c_scan3 = st.columns([2, 1.5, 1.5])
     with c_scan1:
         max_pool_size = st.slider("第一階段初篩上限（檔數）", 30, 80, 60, 10, key="lp_pool_size")
@@ -729,24 +856,23 @@ def render_low_price_tab(
 
     if clear_cache_btn:
         fetch_raw_universe_cached.clear()
+        _fetch_finviz_quote_detail_cached.clear()
         parse_google_news_rss_cached.clear()
         start_scan_btn = True
 
     if start_scan_btn:
-        with st.spinner("正在執行兩段式擷取（初篩候選池 → 補齊日線與財報數據，含防限流退避）..."):
+        with st.spinner("正在透過 Finviz 抓取全美股初篩與財報數據，並同步計算 6 個月日線指標..."):
             bundle = fetch_raw_universe_cached(max_candidates=max_pool_size)
             st.session_state["lp_raw_bundle"] = bundle
             if not bundle or not bundle.get("rows"):
-                st.error("❌ 抓不到任何股票資料，可能是 Yahoo Finance 暫時觸發速率限制（HTTP 429），請等待 1–2 分鐘後再試。")
+                st.error("❌ 抓不到任何股票資料，可能是暫時觸發速率限制，請等待 1–2 分鐘後再試。")
                 return
 
-    # 尚未掃描提示（避免開啟網頁自動拖慢其他分頁）
     bundle = st.session_state.get("lp_raw_bundle")
     if not bundle or not bundle.get("rows"):
         st.info("📌 **尚未掃描**（為避免切換分頁時拖慢整體速度，本頁預設不自動爬蟲）。請點擊上方 **「🚀 開始掃描 / 重新掃描」** 按鈕啟動擷取。")
         return
 
-    # --- 可折疊參數調整區（快取外部即時過濾，不重發 API）---
     with st.expander("⚙️ 篩選參數、硬排除選項與評分權重設定（調整即時生效，不重抓 API）", expanded=False):
         st.markdown("**1. 硬性排除與合規開關**")
         eh1, eh2, eh3, eh4 = st.columns(4)
@@ -781,7 +907,6 @@ def render_low_price_tab(
         w_theme = w4.slider("題材熱度 (%)", 0, 100, 20, 5, key="lp_w_theme")
         weights = {"fund": w_fund, "vol": w_vol, "tech": w_tech, "theme": w_theme}
 
-    # --- 執行硬排除與量化過濾 ---
     blacklist_set = set(x.strip().upper() for x in st.session_state["lp_blacklist_data"].get("excluded_tickers", []))
     raw_rows = bundle["rows"]
 
@@ -807,7 +932,6 @@ def render_low_price_tab(
 
     st.session_state["lp_excluded_log"] = excluded_log
 
-    # 排除統計透明度摘要
     st.markdown(
         f"**📊 過濾摘要**：初篩 **{len(raw_rows)}** 檔（{bundle['stage1_source']}） → "
         f"已排除中概／黑名單 **{cnt_china}** 檔、生技研發 **{cnt_biotech}** 檔、非普通股／其他 **{cnt_other_excl}** 檔 → "
@@ -831,7 +955,6 @@ def render_low_price_tab(
                 st.toast(f"已將 {tk_bl} 加入黑名單（{sync_msg}）")
                 st.rerun()
 
-    # 量化條件過濾（資料缺漏時標記缺值，不當失敗報錯）
     passed_rows = []
     for r in after_hard:
         if not (price_range[0] <= r["price"] <= price_range[1]):
@@ -853,7 +976,7 @@ def render_low_price_tab(
             non_null_profits = [x for x in profit_vals if x is not None]
             if non_null_profits and not any(x > 0 for x in non_null_profits):
                 continue
-        is_fin_or_util = r["sector"] in ("Financial Services", "Utilities")
+        is_fin_or_util = r["sector"] in ("Financial", "Financial Services", "Utilities")
         if (not is_fin_or_util) and r["debt_to_equity"] is not None and r["debt_to_equity"] > max_dte:
             continue
 
@@ -865,14 +988,11 @@ def render_low_price_tab(
         st.warning("⚠️ 目前設定的量化條件過於嚴格，導致**所有候選標的皆被過濾排除（0 檔）**。請展開上方「⚙️ 篩選參數」適度放寬 Beta、ATR% 或市值門檻。")
         return
 
-    # 先以無新聞基礎分初步排序，僅針對前 25 檔呼叫 Google News RSS 探勘題材（避免過多請求）
     for item in passed_rows:
-        base_s = compute_scores(item, weights)
-        item.update(base_s)
+        item.update(compute_scores(item, weights))
     passed_rows.sort(key=lambda x: x["composite_score"], reverse=True)
 
-    top_for_news = passed_rows[:25]
-    for idx, item in enumerate(top_for_news):
+    for item in passed_rows[:25]:
         news_items = parse_google_news_rss_cached(item["ticker"], fetch_news_text_fn, max_items=3, days=30)
         item["news_items"] = news_items
         item["theme_tags"] = tag_themes(item["sector"], item["industry"], item["business_summary_snippet"], news_items)
@@ -887,10 +1007,7 @@ def render_low_price_tab(
     df_final = pd.DataFrame(passed_rows)
     st.session_state["lp_screener_df"] = df_final
 
-    # --- 選股結果上方：AI 決策中心按鈕 ---
-    run_ai_selected_top, run_ai_top5_top = False, False
-
-    # --- 選股結果互動表格 ---
+    st.markdown("---")
     st.subheader(f"📋 低價穩健候選名單（共 {len(df_final)} 檔，依綜合分數排序）")
 
     table_rows = []
@@ -951,7 +1068,6 @@ def render_low_price_tab(
     selected_tickers = edited_df[edited_df["送 AI"] == True]["代號"].tolist()
     st.session_state["lp_selected_tickers"] = selected_tickers
 
-    # --- Inline 快速操作卡片：加入美股觀察清單 / 單股深研 / 新聞展開 ---
     with st.expander("📌 快速操作：加入美股觀察清單、檢視新聞與帶入單股深研（前 15 檔）", expanded=False):
         us_wl = st.session_state["watchlists"].get("US", [])
         for _, row in df_final.head(15).iterrows():
@@ -977,7 +1093,6 @@ def render_low_price_tab(
                 if st.button("🔬 帶入深研分析", key=f"lp_deep_{tk}", use_container_width=True):
                     st.session_state["lp_deep_ticker"] = tk
 
-        # 加入觀察清單確認提示（沿用既有確認風格）
         pending_tk = st.session_state.get("lp_pending_add_wl", "")
         if pending_tk:
             st.warning(f"⚠️ 確定要將 **{pending_tk}** 加入「美股觀察清單」並同步至 GitHub 嗎？")
@@ -993,7 +1108,6 @@ def render_low_price_tab(
                 st.session_state["lp_pending_add_wl"] = ""
                 st.rerun()
 
-    # 若使用者點擊了某檔「帶入深研分析」，直接於此展開
     if st.session_state.get("lp_deep_ticker"):
         with st.container(border=True):
             _render_inline_single_deep_analysis(st.session_state["lp_deep_ticker"], get_tw_monthly_revenue_fn)
@@ -1001,15 +1115,12 @@ def render_low_price_tab(
                 st.session_state["lp_deep_ticker"] = ""
                 st.rerun()
 
-    # --- 選股結果下方：AI 決策中心按鈕 ---
+    # 只保留表格下方單一組 AI 決策按鈕
     st.markdown("---")
     bot_ai_c1, bot_ai_c2 = st.columns(2)
     run_ai_selected_bot = bot_ai_c1.button("🤖 送出勾選標的至 AI 決策中心（上限 10 檔）", use_container_width=True, key="lp_ai_sel_bot")
     run_ai_top5_bot = bot_ai_c2.button("⚡ 一鍵送出綜合前 5 檔至 AI 決策中心", type="primary", use_container_width=True, key="lp_ai_top5_bot")
 
-    # =========================================================
-    # 本分頁內嵌「AI 決策中心」區塊
-    # =========================================================
     st.subheader("🧠 低價穩健選股・內嵌 AI 決策中心")
     user_api_key = st.text_input(
         "Gemini API Key（若已於 Streamlit Secrets 設定 GEMINI_API_KEY 可留空）",
@@ -1018,14 +1129,14 @@ def render_low_price_tab(
     )
 
     trigger_tickers = None
-    if run_ai_selected_top or run_ai_selected_bot:
+    if run_ai_selected_bot:
         if not selected_tickers:
             st.warning("⚠️ 請先在上方表格最左側勾選至少 1 檔股票，再點擊送出。")
         elif len(selected_tickers) > 10:
             st.warning(f"⚠️ 您目前勾選了 {len(selected_tickers)} 檔，超過上限 10 檔（為避免超長 Token 與逾時，請精簡至 10 檔以內）。")
         else:
             trigger_tickers = selected_tickers
-    elif run_ai_top5_top or run_ai_top5_bot:
+    elif run_ai_top5_bot:
         trigger_tickers = df_final["ticker"].head(5).tolist()
 
     if trigger_tickers:
