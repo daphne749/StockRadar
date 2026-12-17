@@ -9,6 +9,11 @@ import requests
 import urllib.parse
 import socket
 import urllib3.util.connection as urllib3_cn
+from decision_center import (
+    render_watchlist_decision_panel,
+    get_cached_decision_badge,
+    DB_DECISION_HISTORY,
+)
 
 # === 1. 網頁全域設定與手機端按鈕優化 ===
 st.set_page_config(page_title="專業波段選股系統", page_icon="📈", layout="wide")
@@ -174,6 +179,9 @@ if 'user_config' not in st.session_state:
 if 'watchlists' not in st.session_state:
     default_wl = {"TW": ["2330.TW", "2454.TW", "2603.TW", "1519.TW"], "US": ["AAPL", "MSFT", "NVDA", "COIN"]}
     st.session_state['watchlists'] = load_json_sync(DB_WATCHLISTS, default_wl)
+
+if 'decision_history' not in st.session_state:
+    st.session_state['decision_history'] = load_json_sync(DB_DECISION_HISTORY, {})
 
 if 'tw_edit_key' not in st.session_state: st.session_state.tw_edit_key = 0
 if 'us_edit_key' not in st.session_state: st.session_state.us_edit_key = 0
@@ -757,8 +765,13 @@ with tab_tw:
                     save_json_sync(DB_WATCHLISTS, st.session_state['watchlists'])
                     st.rerun()
 
-    tw_data = [analyze_stock_master(t, is_tw=True) for t in st.session_state['watchlists']['TW']]
-    tw_overview = [d["overview"] for d in tw_data if d]
+    tw_overview = []
+    for t in st.session_state['watchlists']['TW']:
+        d = analyze_stock_master(t, is_tw=True)
+        if d:
+            row = d["overview"].copy()
+            row["AI 決策紀錄"] = get_cached_decision_badge(t, st.session_state['decision_history'])
+            tw_overview.append(row)
     
     if tw_overview:
         df_tw_view = pd.DataFrame(tw_overview)
@@ -802,6 +815,18 @@ with tab_tw:
                     st.rerun()
     else:
         st.info("台股觀察清單目前為空，請從上方輸入代號新增。")
+
+    st.markdown("---")
+    render_watchlist_decision_panel(
+        market_key="TW",
+        watchlist_tickers=st.session_state['watchlists']['TW'],
+        user_config=st.session_state['user_config'],
+        load_json_sync=load_json_sync,
+        save_json_sync=save_json_sync,
+        send_discord_msg=send_discord_msg,
+        tw_stock_names=TW_STOCK_NAMES,
+        get_tw_monthly_revenue_fn=get_tw_monthly_revenue,
+    )
 
     st.markdown("---")
     st.subheader("🔍 市場動態掃描 (非主流・隱藏多頭・籌碼共振)")
@@ -873,8 +898,13 @@ with tab_us:
                     save_json_sync(DB_WATCHLISTS, st.session_state['watchlists'])
                     st.rerun()
 
-    us_data = [analyze_stock_master(t, is_tw=False) for t in st.session_state['watchlists']['US']]
-    us_overview = [d["overview"] for d in us_data if d]
+    us_overview = []
+    for t in st.session_state['watchlists']['US']:
+        d = analyze_stock_master(t, is_tw=False)
+        if d:
+            row = d["overview"].copy()
+            row["AI 決策紀錄"] = get_cached_decision_badge(t, st.session_state['decision_history'])
+            us_overview.append(row)
     
     if us_overview:
         df_us_view = pd.DataFrame(us_overview)
@@ -915,6 +945,18 @@ with tab_us:
                     st.rerun()
     else:
         st.info("美股觀察清單目前為空，請從上方輸入代號新增。")
+
+    st.markdown("---")
+    render_watchlist_decision_panel(
+        market_key="US",
+        watchlist_tickers=st.session_state['watchlists']['US'],
+        user_config=st.session_state['user_config'],
+        load_json_sync=load_json_sync,
+        save_json_sync=save_json_sync,
+        send_discord_msg=send_discord_msg,
+        tw_stock_names=TW_STOCK_NAMES,
+        get_tw_monthly_revenue_fn=get_tw_monthly_revenue,
+    )
 
     st.markdown("---")
     st.subheader("🔍 市場動態掃描 (隱藏多頭 / 熱門權值股)")
