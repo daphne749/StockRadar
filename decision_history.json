@@ -1,0 +1,17 @@
+{
+    "2355.TW": [
+        {
+            "date": "2026-12-18",
+            "analyzed_at": "2026-12-18 03:10",
+            "decision": "WAIT",
+            "overall_score": 65,
+            "price": 61.1,
+            "ma20_above_ma50": true,
+            "rsi14": 45.61,
+            "is_vol_breakout": false,
+            "obv_divergence": "⚠️ 頂背離（價漲量能未跟上）",
+            "rev_yoy": 24.7,
+            "fcf_now": -70044000.0
+        }
+    ]
+}
