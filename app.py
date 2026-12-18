@@ -228,7 +228,7 @@ def load_alert_for_edit(tk):
 if "alert_ticker" not in st.session_state:
     reset_alert_form()
 
-# === 3. 核心指標與新聞探勘模組 ===
+# === 3. 核心指標、新聞與台股籌碼／月營收模組 ===
 def calculate_indicators(df):
     df["MA20"] = df["Close"].rolling(20).mean()
     df["MA50"] = df["Close"].rolling(50).mean()
@@ -283,7 +283,6 @@ def get_finmind_chips(ticker, days=5):
         pass
     return {"外資近5日(張)": 0, "投信近5日(張)": 0, "狀態": "無資料/頻率限制"}
 
-# === 3.5 AI 基本面深度篩選與研究助理模組 ===
 @st.cache_data(ttl=43200)
 def get_tw_monthly_revenue(stock_id):
     start_date = (datetime.date.today() - datetime.timedelta(days=450)).strftime("%Y-%m-%d")
@@ -309,114 +308,6 @@ def get_tw_monthly_revenue(stock_id):
     except Exception:
         pass
     return None
-
-@st.cache_data(ttl=43200)
-def screen_fundamental_stocks(is_tw=True):
-    pool = ["2330.TW", "2454.TW", "2308.TW", "2382.TW", "3017.TW", "1519.TW", "2345.TW", "2368.TW", "3324.TW", "2449.TW"] if is_tw else ["NVDA", "MSFT", "AAPL", "GOOGL", "AMZN", "META", "AMD", "AVGO", "VRT", "PLTR", "CRWD"]
-    results = []
-    today_str = datetime.date.today().strftime("%Y-%m-%d")
-    
-    for ticker in pool:
-        try:
-            stock = yf.Ticker(ticker)
-            info = stock.info
-            
-            eps_ttm = info.get("trailingEps", None)
-            gross_margin = info.get("grossMargins", None)
-            op_margin = info.get("operatingMargins", None)
-            debt_to_equity = info.get("debtToEquity", None)
-            rev_growth_yf = info.get("revenueGrowth", None)
-            
-            gm_pct = round(gross_margin * 100, 2) if gross_margin is not None else None
-            op_pct = round(op_margin * 100, 2) if op_margin is not None else None
-            dte_val = round(debt_to_equity, 2) if debt_to_equity is not None else None
-            
-            stock_id = ticker.replace(".TW", "").replace(".TWO", "")
-            if is_tw:
-                name = TW_STOCK_NAMES.get(stock_id, info.get("shortName", stock_id))
-                rev_data = get_tw_monthly_revenue(stock_id)
-                if rev_data and rev_data["營收年增率(%)"] is not None:
-                    rev_str = f"{rev_data['月營收(億)']} 億台幣 ({rev_data['最新期別']})"
-                    yoy_val = rev_data["營收年增率(%)"]
-                    source_str = "FinMind (月營收) / Yahoo Finance (財報指標)"
-                else:
-                    rev_str = "依最新季報"
-                    yoy_val = round(rev_growth_yf * 100, 2) if rev_growth_yf is not None else 0
-                    source_str = "Yahoo Finance (季報與TTM數據)"
-            else:
-                name = info.get("shortName", ticker)
-                rev_str = "依最新季報 (美股無月營收制度)"
-                yoy_val = round(rev_growth_yf * 100, 2) if rev_growth_yf is not None else 0
-                source_str = "Yahoo Finance (SEC 季報/年報 TTM 數據)"
-            
-            if eps_ttm and eps_ttm > 0 and yoy_val and yoy_val > 5 and op_pct and op_pct > 10:
-                news_text = fetch_news_text(ticker, is_tw)
-                
-                reasons = []
-                if yoy_val > 20: reasons.append(f"營收年增率高達 {yoy_val}%，展現強勁的市場需求與出貨動能")
-                else: reasons.append(f"營收年增率維持 {yoy_val}% 穩健成長")
-                if gm_pct and gm_pct > 40: reasons.append(f"毛利率達 {gm_pct}%，顯示產品具備高度定價權或技術護城河")
-                if op_pct and op_pct > 20: reasons.append(f"營業利益率達 {op_pct}%，本業獲利能力與費用控管極佳")
-                if "AI" in news_text or "伺服器" in news_text or "晶片" in news_text:
-                    reasons.append("近期市場新聞指出公司受惠於 AI 算力、雲端基建或先進製程規格升級趨勢")
-                
-                risks = []
-                if dte_val and dte_val > 100:
-                    risks.append(f"負債權益比 (Debt/Equity) 達 {dte_val}%，財務槓桿偏高，需留意高利率環境下的利息負擔")
-                elif dte_val is None:
-                    risks.append("公開資料庫暫缺最新負債比率細節，需防範隱藏性財務槓桿風險")
-                else:
-                    risks.append(f"目前負債權益比為 {dte_val}%，財務結構尚屬穩健，惟需留意終端客戶拉貨是否出現季節性放緩")
-                
-                fwd_pe = info.get("forwardPE", 0)
-                if fwd_pe and fwd_pe > 25:
-                    risks.append(f"遠期本益比達 {round(fwd_pe, 1)} 倍，市場已反映部分樂觀預期，若未來營收增速放緩恐面臨估值修正")
-                if is_tw:
-                    risks.append("外銷導向產業需持續留意新台幣匯率波動對毛利率的潛在侵蝕")
-
-                checks = [
-                    "下一次法說會或財報會議中，管理層對下一季毛利率與資本支出的最新指引 (Guidance)。",
-                    "營收成長是否來自實質終端需求擴大，而非客戶端短期提前拉貨（需交叉比對存貨週轉天數變化）。",
-                    "近期是否有可轉換公司債 (CB) 轉換、大股東申報轉讓，或高額資本支出導致自由現金流轉負的狀況。"
-                ]
-                
-                results.append({
-                    "ticker": stock_id if is_tw else ticker,
-                    "full_ticker": ticker,
-                    "name": name,
-                    "rev_str": rev_str,
-                    "yoy": f"{yoy_val}%",
-                    "eps_ttm": f"{eps_ttm:.2f}",
-                    "gm": f"{gm_pct}%" if gm_pct is not None else "N/A",
-                    "opm": f"{op_pct}%" if op_pct is not None else "N/A",
-                    "debt": f"負債權益比 {dte_val}%" if dte_val is not None else "需查閱財報附註",
-                    "reasons": "；".join(reasons) + "。",
-                    "risks": "；".join(risks) + "。",
-                    "checks": checks,
-                    "date": today_str,
-                    "source": source_str
-                })
-        except Exception:
-            continue
-    return results
-
-def call_gemini_research_assistant(api_key, stock_data_list, market_name):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    prompt = f"""
-請你扮演一位專業的台美股研究助理，根據最近一期月營收、年增率、近四季 EPS、毛利率、營業利益率及負債狀況，篩選出基本面值得進一步研究的{market_name}。請列出股票代號、公司名稱、最新可查證的數據、成長原因、潛在風險，以及還要確認的資訊。請註明資料日期與來源，不要只因為股價上漲就判定它有潛力。
-
-以下是系統今日即時從公開資料庫抓取並初步篩選出的真實基本面數據 JSON：
-{json.dumps(stock_data_list, ensure_ascii=False, indent=2)}
-
-請嚴格根據上述真實數據（切勿自行編造數字），用台灣繁體中文撰寫深度的研究助理分析報告。
-"""
-    try:
-        res = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=30)
-        if res.status_code == 200:
-            return res.json()["candidates"][0]["content"]["parts"][0]["text"]
-        return f"⚠️ AI 連線失敗 (狀態碼 {res.status_code})，請確認 API Key 是否正確。"
-    except Exception as e:
-        return f"⚠️ 呼叫 AI 時發生錯誤：{e}"
 
 # === 4. 整合分析引擎 (已加入空值防呆保護) ===
 @st.cache_data(ttl=1800)
@@ -634,114 +525,13 @@ def color_us(val):
         return f'color: {color}; font-weight: bold;'
     return ''
 
-# === 7. 介面呈現 (六大分頁) ===
-tab_ai_rec, tab_tw, tab_us, tab_alerts, tab_tearsheet, tab_low_price = st.tabs([
-    "🤖 AI 潛力股推薦",
+# === 7. 介面呈現 (四大核心分頁) ===
+tab_tw, tab_us, tab_alerts, tab_low_price = st.tabs([
     "🇹🇼 台股波段雷達", 
     "🇺🇸 美股波段雷達", 
     "🔔 智慧趨勢提醒與健檢", 
-    "📄 一鍵個股簡報",
     "💎 低價穩健選股（$1–$40）"
 ])
-
-# ----------------- 分頁 0：AI 基本面潛力股推薦 -----------------
-with tab_ai_rec:
-    st.header("🤖 專業台美股基本面研究助理")
-    st.markdown("""
-    <div style="background-color: #262730; padding: 15px; border-radius: 8px; border: 1px solid #4f4f4f; margin-bottom: 20px;">
-        <span style="font-size: 1.05em; font-weight: bold; color: #00cc96;">📋 研究助理篩選準則（每次開啟自動更新）：</span><br>
-        <span style="color: #d1d1d1;">
-        本模組嚴格依據<b>最近一期月營收、年增率、近四季 EPS、毛利率、營業利益率及負債狀況</b>進行客觀量化篩選，<b>絕不因為股價短期上漲就判定具備潛力</b>。<br>
-        系統已自動為您過濾出「營收年增 > 5%」、「近四季 EPS > 0」且「營業利益率 > 10%」之基本面績優標的：
-        </span>
-    </div>
-    """, unsafe_allow_html=True)
-
-    with st.expander("🔑 進階設定：連結 Gemini API 啟動深度 AI 推理（選填）"):
-        gemini_key = st.text_input("輸入 Gemini API Key（留空則使用系統內建量化研究報告）", type="password")
-
-    with st.spinner("研究助理正在調閱台美股最新財報、月營收與負債數據..."):
-        tw_picks = screen_fundamental_stocks(is_tw=True)
-        us_picks = screen_fundamental_stocks(is_tw=False)
-
-    col_r1, col_r2 = st.columns(2)
-    with col_r1:
-        if st.button("🔄 強制重新抓取最新財報", use_container_width=True):
-            st.cache_data.clear()
-            st.rerun()
-    with col_r2:
-        if st.button("📲 將今日潛力股推播至 Discord", use_container_width=True):
-            msg_lines = [f"**🤖 AI 基本面潛力股日報 ({datetime.date.today()})**\n"]
-            if tw_picks:
-                msg_lines.append("**🇹🇼 台股篩選名單：**")
-                for item in tw_picks:
-                    msg_lines.append(f"• **{item['ticker']} {item['name']}**：年增 {item['yoy']}｜EPS {item['eps_ttm']}｜毛利 {item['gm']}｜營益 {item['opm']}")
-            if us_picks:
-                msg_lines.append("\n**🇺🇸 美股篩選名單：**")
-                for item in us_picks:
-                    msg_lines.append(f"• **{item['ticker']} ({item['name']})**：年增 {item['yoy']}｜EPS ${item['eps_ttm']}｜毛利 {item['gm']}｜營益 {item['opm']}")
-            if not tw_picks and not us_picks:
-                msg_lines.append("今日暫無符合嚴格基本面條件之標的。")
-            ok, status_msg = send_discord_msg("\n".join(msg_lines))
-            if ok: st.success("✅ 已成功推播至您的 Discord！")
-            else: st.error(f"❌ {status_msg}")
-
-    st.subheader("🇹🇼 台股基本面潛力研究名單")
-    if gemini_key and tw_picks:
-        with st.spinner("🤖 AI 研究助理正在撰寫台股深度報告..."):
-            st.markdown(call_gemini_research_assistant(gemini_key, tw_picks, "台股"))
-    elif tw_picks:
-        for item in tw_picks:
-            checks_html = "".join([f"<li>{c}</li>" for c in item["checks"]])
-            st.markdown(f"""
-            <div style="border-left: 5px solid #ff4b4b; padding: 15px; background-color: #1e1e1e; border-radius: 8px; margin-bottom: 16px;">
-                <h4 style="margin-top: 0; color: #ff4b4b;">📌 {item['ticker']} {item['name']}</h4>
-                <p style="margin-bottom: 8px;"><b>📊 最新可查證數據：</b><br>
-                • <b>最近期營收：</b>{item['rev_str']} (年增率 <b>{item['yoy']}</b>)<br>
-                • <b>獲利能力：</b>近四季 EPS <b>{item['eps_ttm']} 元</b> ｜ 毛利率 <b>{item['gm']}</b> ｜ 營業利益率 <b>{item['opm']}</b><br>
-                • <b>負債狀況：</b>{item['debt']}</p>
-                <p style="margin-bottom: 8px;"><b>🚀 成長原因：</b><span style="color:#00cc96;">{item['reasons']}</span></p>
-                <p style="margin-bottom: 8px;"><b>⚠️ 潛在風險：</b><span style="color:#ffc107;">{item['risks']}</span></p>
-                <div style="background-color: #2b2b2b; padding: 10px; border-radius: 5px; margin-top: 8px;">
-                    <b style="color: #63b3ed;">🔍 還要確認的資訊：</b>
-                    <ul style="margin-top: 5px; margin-bottom: 0; padding-left: 20px; color: #d1d1d1;">
-                        {checks_html}
-                    </ul>
-                </div>
-                <div style="text-align: right; margin-top: 6px;"><small style="color: gray;">📅 資料檢索日期：{item['date']} ｜ 📚 資料來源：{item['source']}</small></div>
-            </div>
-            """, unsafe_allow_html=True)
-    else:
-        st.info("目前候選池中暫無同時滿足所有嚴格基本面條件的台股。")
-
-    st.markdown("---")
-    st.subheader("🇺🇸 美股基本面潛力研究名單")
-    if gemini_key and us_picks:
-        with st.spinner("🤖 AI 研究助理正在撰寫美股深度報告..."):
-            st.markdown(call_gemini_research_assistant(gemini_key, us_picks, "美股"))
-    elif us_picks:
-        for item in us_picks:
-            checks_html = "".join([f"<li>{c}</li>" for c in item["checks"]])
-            st.markdown(f"""
-            <div style="border-left: 5px solid #00cc96; padding: 15px; background-color: #1e1e1e; border-radius: 8px; margin-bottom: 16px;">
-                <h4 style="margin-top: 0; color: #00cc96;">📌 {item['ticker']} ({item['name']})</h4>
-                <p style="margin-bottom: 8px;"><b>📊 最新可查證數據：</b><br>
-                • <b>最近期營收表現：</b>{item['rev_str']} (年增率 <b>{item['yoy']}</b>)<br>
-                • <b>獲利能力：</b>近四季 EPS <b>${item['eps_ttm']}</b> ｜ 毛利率 <b>{item['gm']}</b> ｜ 營業利益率 <b>{item['opm']}</b><br>
-                • <b>負債狀況：</b>{item['debt']}</p>
-                <p style="margin-bottom: 8px;"><b>🚀 成長原因：</b><span style="color:#00cc96;">{item['reasons']}</span></p>
-                <p style="margin-bottom: 8px;"><b>⚠️ 潛在風險：</b><span style="color:#ffc107;">{item['risks']}</span></p>
-                <div style="background-color: #2b2b2b; padding: 10px; border-radius: 5px; margin-top: 8px;">
-                    <b style="color: #63b3ed;">🔍 還要確認的資訊：</b>
-                    <ul style="margin-top: 5px; margin-bottom: 0; padding-left: 20px; color: #d1d1d1;">
-                        {checks_html}
-                    </ul>
-                </div>
-                <div style="text-align: right; margin-top: 6px;"><small style="color: gray;">📅 資料檢索日期：{item['date']} ｜ 📚 資料來源：{item['source']}</small></div>
-            </div>
-            """, unsafe_allow_html=True)
-    else:
-        st.info("目前候選池中暫無同時滿足所有嚴格基本面條件的美股。")
 
 # ----------------- 分頁 1：台股波段雷達 -----------------
 with tab_tw:
@@ -908,7 +698,7 @@ with tab_us:
     <div style="background-color: #262730; padding: 15px; border-radius: 8px; border: 1px solid #4f4f4f; margin-bottom: 20px;">
         <span style="font-size: 1.1em; font-weight: bold; color: #00cc96;">核心策略：全美股動態撈股 + 20MA 回調買入法</span><br>
         <span style="color: #d1d1d1;">
-        1. <b>第一階段（全美股動態初篩）</b>：透過 <code>yfinance.EquityQuery</code> 即時向 NYSE／NASDAQ／AMEX 撈取符合價位、市值與流動性之普通股。<br>
+        1. <b>第一階段（全美股動態初篩）</b>：即時向 NYSE／NASDAQ／AMEX 撈取符合價位、市值與流動性之普通股。<br>
         2. <b>隱藏多頭 vs 全市場</b>：勾選「只抓隱藏多頭」時自動聚焦中小型成長股並嚴格鎖定 20MA 回踩；<b>取消勾選則納入大型熱門權值股並放寬技術位階</b>。
         </span>
     </div>
@@ -1240,66 +1030,7 @@ with tab_alerts:
                     if ok: st.success("📲 已自動將上述觸發警報推播至您的 Discord！")
                     else: st.warning(f"⚠️ Discord 自動推播未完成：{msg}")
 
-# ----------------- 分頁 4：一鍵個股簡報 -----------------
-with tab_tearsheet:
-    st.header("📄 機構級一鍵個股快照")
-    st.markdown("輸入代號，自動產出結構化簡報。")
-    
-    c_ts_in, c_ts_btn = st.columns([3, 1])
-    with c_ts_in:
-        ts_ticker = st.text_input("輸入股票代號", placeholder="例如: 2330.TW", label_visibility="collapsed")
-    with c_ts_btn:
-        ts_submit = st.button("📊 生成", use_container_width=True)
-
-    if ts_submit and ts_ticker:
-        with st.spinner("彙整全球資料庫中..."):
-            stock = yf.Ticker(ts_ticker.strip().upper())
-            info = stock.info
-            
-            base_ticker = ts_ticker.strip().upper().replace(".TW", "").replace(".TWO", "")
-            if (".TW" in ts_ticker.upper() or ".TWO" in ts_ticker.upper()) and base_ticker in TW_STOCK_NAMES:
-                name = TW_STOCK_NAMES[base_ticker]
-            else:
-                name = info.get("longName", info.get("shortName", ts_ticker))
-                
-            sector = info.get("sector", "無資料")
-            industry = info.get("industry", "無資料")
-            summary = info.get("longBusinessSummary", "暫無業務簡介資料。")
-            pe = info.get("trailingPE", "N/A")
-            fwd_pe = info.get("forwardPE", "N/A")
-            eps = info.get("trailingEps", "N/A")
-            dividend = info.get("dividendYield", 0) * 100 if info.get("dividendYield") else "N/A"
-            high_52 = info.get("fiftyTwoWeekHigh", "N/A")
-            low_52 = info.get("fiftyTwoWeekLow", "N/A")
-            current_price = info.get("currentPrice", info.get("previousClose", "N/A"))
-            
-            st.markdown(f"## 🏢 {name} ({ts_ticker.upper()})")
-            st.markdown(f"**板塊 / 產業：** {sector} / {industry}")
-            
-            c1, c2 = st.columns(2)
-            c1.metric("目前報價", f"{current_price}")
-            c2.metric("近四季 EPS", f"{eps}")
-            c3, c4 = st.columns(2)
-            c3.metric("本益比 (PE)", f"{round(pe, 2) if isinstance(pe, float) else pe}")
-            c4.metric("殖利率", f"{round(dividend, 2)}%" if isinstance(dividend, float) else "N/A")
-            
-            st.markdown("### 📋 業務概覽")
-            st.info(summary)
-            
-            st.markdown("### 📈 估值與價格位階")
-            st.write(f"- **52週高點 / 低點**：{high_52} / {low_52}")
-            st.write(f"- **遠期本益比 (Forward PE)**：{round(fwd_pe, 2) if isinstance(fwd_pe, float) else fwd_pe}")
-            
-            st.markdown("### 📰 近期市場關鍵字偵測")
-            news_html = fetch_news_text(ts_ticker, ".TW" in ts_ticker.upper() or ".TWO" in ts_ticker.upper())
-            if any(k in news_html for k in ["創新高", "大增", "看好", "受惠"]): 
-                st.success("雷達偵測到近期包含「創新高、大增、看好」等正面關鍵字。")
-            elif any(k in news_html for k in ["衰退", "下修", "轉虧"]): 
-                st.error("雷達偵測到近期包含「衰退、下修」等保守關鍵字。")
-            else: 
-                st.write("近期新聞情緒平穩。")
-
-# ----------------- 分頁 5：低價穩健選股（$1–$40） -----------------
+# ----------------- 分頁 4：低價穩健選股（$1–$40） -----------------
 with tab_low_price:
     render_low_price_tab(
         load_json_sync=load_json_sync,
