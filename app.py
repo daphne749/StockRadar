@@ -400,14 +400,6 @@ def analyze_stock_master(ticker, is_tw=True, max_price=99999, min_foreign=0, min
             "防守停損": float(ma20 * 0.97),
             "停利目標": float(latest_price * 1.30),
             "建議買進股數": affordable_shares
-        },
-        "eps_details": {
-            "標的": display_ticker,
-            "過去4季 EPS": round(trailing_eps, 2) if trailing_eps else "N/A",
-            "明年預估 EPS": round(forward_eps, 2) if forward_eps else "N/A",
-            "EPS 預估年增率": f"{round(eps_growth, 2)}%" if eps_growth else "N/A",
-            "遠期本益比": round(forward_pe, 2) if forward_pe else "N/A",
-            "未來性評估": future_topic
         }
     }
 
@@ -657,7 +649,7 @@ with tab_tw:
             )
 
         with st.spinner(f"第三階段：對技術面過關的 {len(tech_passed)} 檔補抓 FinMind 法人籌碼與估值..."):
-            scan_res, eps_res = [], []
+            scan_res = []
             for t in tech_passed:
                 res = analyze_stock_master(
                     t, is_tw=True, max_price=max_price_tw,
@@ -665,7 +657,6 @@ with tab_tw:
                 )
                 if res:
                     scan_res.append(res["overview"])
-                    eps_res.append(res["eps_details"])
 
         st.caption(
             f"📡 資料源：{tw_stats['source']} ｜ 全市場母體 **{tw_stats['total_market']}** 檔 → "
@@ -679,8 +670,6 @@ with tab_tw:
                 pd.DataFrame(scan_res).style.map(color_tw, subset=['單日漲跌(%)', '近一月漲跌(%)']),
                 use_container_width=True, hide_index=True
             )
-            with st.expander("📊 點擊展開 EPS 獲利分析表"):
-                st.table(pd.DataFrame(eps_res))
             
             dc_lines = [f"**🇹🇼 台股全市場波段雷達掃描 ({datetime.date.today()})**\n"]
             for r in scan_res[:15]:
@@ -814,12 +803,11 @@ with tab_us:
             )
 
         with st.spinner(f"第三階段：對技術面過關的 {len(tech_passed_us)} 檔補抓遠期本益比與題材新聞..."):
-            scan_res_us, eps_res_us = [], []
+            scan_res_us = []
             for t in tech_passed_us:
                 res = analyze_stock_master(t, is_tw=False, max_price=max_price_us, filter_stealth=stealth_only_us)
                 if res:
                     scan_res_us.append(res["overview"])
-                    eps_res_us.append(res["eps_details"])
 
         st.caption(
             f"📡 資料源：{us_stats['source']} ｜ 市場符合初篩 **{us_stats['total_market']}** 檔 → "
@@ -833,8 +821,6 @@ with tab_us:
                 pd.DataFrame(scan_res_us).style.map(color_us, subset=['單日漲跌(%)', '近一月漲跌(%)']), 
                 use_container_width=True, hide_index=True
             )
-            with st.expander("📊 點擊展開 EPS 獲利分析表"):
-                st.table(pd.DataFrame(eps_res_us))
             
             dc_lines_us = [f"**🇺🇸 美股全市場波段雷達掃描 ({datetime.date.today()}｜{mode_label})**\n"]
             for r in scan_res_us[:15]:
