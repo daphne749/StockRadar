@@ -13,5 +13,20 @@
             "rev_yoy": 24.7,
             "fcf_now": -70044000.0
         }
+    ],
+    "FTNT": [
+        {
+            "date": "2026-12-28",
+            "analyzed_at": "2026-12-29 12:05",
+            "decision": "WAIT",
+            "overall_score": 76,
+            "price": 202.79,
+            "ma20_above_ma50": true,
+            "rsi14": 74.49,
+            "is_vol_breakout": false,
+            "obv_divergence": "無明顯背離",
+            "rev_yoy": 20.49,
+            "fcf_now": 881800000.0
+        }
     ]
 }
