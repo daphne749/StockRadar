@@ -33,5 +33,12 @@
         "note": "沒跌下來反而轉強，一樣等站穩 151～152 元以上再補。",
         "target_price": 151.0,
         "reminder_date": ""
+    },
+    "CHKP": {
+        "status": "observing",
+        "cost": 0.0,
+        "note": "1. RSI(14) 從超買區（>70）降溫至 50～60\n2. 價拉回 20MA 或布林中軌、量縮止穩\n3. OBV 維持高檔不破前低",
+        "target_price": 185.0,
+        "reminder_date": ""
     }
 }
